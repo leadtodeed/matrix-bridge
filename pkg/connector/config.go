@@ -126,6 +126,9 @@ func (c *Connector) ValidateConfig() error {
 		}
 		seen[n.ID] = true
 	}
+	if cfg.BackfillLimit < 0 || cfg.BackfillLimit > 200 {
+		problems = append(problems, fmt.Sprintf("network.backfill_limit is %d; the inbox gives at most 200 messages at once", cfg.BackfillLimit))
+	}
 	switch cfg.DeletedMessages {
 	case "", "mark", "redact":
 	default:
@@ -242,6 +245,9 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Str|up.Null, "jwt", "audience")
 	helper.Copy(up.Str|up.Null, "jwt", "ttl")
 	helper.Copy(up.Str, "user_agent")
+	if ua, _ := helper.Get(up.Str, "user_agent"); ua == "l2d-matrix-bridge/0.1" {
+		helper.Set(up.Str, "", "user_agent") // 0.x's example: take the versioned default
+	}
 	helper.Copy(up.Str, "tenant")
 	helper.Copy(up.List, "numbers")
 	upgradeOneNumber(helper)

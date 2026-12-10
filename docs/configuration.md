@@ -31,7 +31,7 @@ config is checked before the bridge connects to anything; a problem stops it wit
 | `puppets` | `[]` | `{mxid, username}`: an inbox username whose inbox messages are posted as that Matrix user (double puppeting), though they have no session here. |
 | `sender_names` | `{}` | Display names for the number's other senders (automations, bots), by inbox username; anybody else is `<name> (l2d)`. |
 | `space_name` | bridgev2's | The name of each login's space of bridged rooms. |
-| `backfill_limit` | `50` | Messages copied into a room when it is created; also the depth of a reconcile (at least 50). |
+| `backfill_limit` | `50` | Messages copied into a room when it is created (at most 200, what the inbox gives at once); also the depth of a reconcile (at least 50). |
 | `deleted_messages` | `mark` | A message deleted for everyone: `mark` keeps it, struck through ("🗑 Deleted: …"), as the inbox shows it to the team; `redact` removes it from the room. |
 | `max_file_bytes` | `52428800` | The largest file bridged either way. A larger one from WhatsApp stays a line naming it; from Matrix it is refused with a notice. |
 | `metrics.listen` | empty | `host:port` for Prometheus metrics at `/metrics`; empty serves none. No authentication: bind it to localhost or a private network. |
@@ -73,8 +73,8 @@ database after that.
 
 ## The bridgev2 sections that matter here
 
-- `bridge.relay`: `enabled: true` and `default_relays: ["l2d:alice"]` let `invite_users` write
-  through alice's login.
+- `bridge.relay`: with `enabled: true`, the first of `default_relays` (say `l2d:alice`) is set as
+  every room's relay, so `invite_users` write through alice's login.
 - `double_puppet`: with the homeserver's appservice double puppeting, a login's own messages from
   the inbox or the apps appear as their Matrix user instead of a ghost.
 - `bridge.permissions`: who may use the bridge. Logins come from the config, so `user` is enough

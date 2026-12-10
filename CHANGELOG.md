@@ -37,8 +37,12 @@ All notable changes to this project are written down here. Versions follow
   `deleted_messages: redact` removes them as 0.x did.
 - A teammate who is one of the logins is posted as their Matrix user by every login, so several
   logins on one feed agree on who sent what.
-- `user_agent` defaults to `matrix-bridge/<version>`, and the app session's device reports the
-  bridge's version.
+- `user_agent` defaults to `matrix-bridge/<version>` (0.x's example value is replaced), and the
+  app session's device reports the bridge's version.
+- A login's state follows its session after sign-in too: `BAD_CREDENTIALS` when the inbox refuses
+  it, `TRANSIENT_DISCONNECT` while the inbox does not answer.
+- Rooms are no longer emptied of other logins' people, the invite_users and the team's ghosts on
+  each resync; the relay from `default_relays` is set on every room, so invite_users can write.
 - Documentation: [configuration](docs/configuration.md) and [operations](docs/operations.md)
   (running it, signing in, secrets and their rotation, metrics and alerts, upgrading, limitations).
 - Releases: images for amd64 and arm64 on `ghcr.io/lead2deed/matrix-bridge`, signed keyless with

@@ -9,7 +9,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -43,10 +42,19 @@ type Client struct {
 	names    map[networkid.UserID]string
 	widPhone map[string]string
 
-	stop context.CancelFunc
-	// Set when a change could not be looked up: the rooms are reconciled
-	// with the inbox from then on, once it answers again.
-	reconcileFrom time.Time
+	stop  context.CancelFunc
+	state status.BridgeStateEvent
+	// The login's metadata (feed cursor, rotated refresh token) is changed
+	// and saved under this.
+	metaMu sync.Mutex
+
+	// A reconcile asked for (after a 410 or a failed lookup), from when;
+	// the rooms a try left (nil: all), and when to try them again. Under mu.
+	reconcileFrom    time.Time
+	reconcileGen     int
+	reconcileRooms   map[int64]bool
+	reconcileNext    time.Time
+	reconcileBackoff backoff
 
 	// Seams to the bridge, which LoadUserLogin wires up and tests replace.
 	emit      func(bridgev2.RemoteEvent)
@@ -56,6 +64,7 @@ type Client struct {
 	roomThreads func(context.Context) ([]int64, error)
 	known       func(context.Context, networkid.MessageID) bool
 	download    func(context.Context, id.ContentURIString, *event.EncryptedFileInfo) ([]byte, error)
+	sendState   func(status.BridgeState)
 
 	loggedIn atomic.Bool
 	// A puppet has no session: it only lets its user be posted as.
@@ -190,7 +199,7 @@ func (c *Client) senderOf(t *Thread, m *Message) bridgev2.EventSender {
 func (c *Client) Connect(ctx context.Context) {
 	if c.puppet {
 		c.loggedIn.Store(true)
-		c.login.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
+		c.setState(status.StateConnected, "", nil)
 		return
 	}
 	loopCtx, cancel := context.WithCancel(context.Background())
@@ -212,28 +221,27 @@ func (c *Client) run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		sessionUp(c.username, false)
 		if unauthorized(err) {
-			c.log().Err(err).Msg("LeadToDeed refused the session; it needs a new one")
-			c.login.BridgeState.Send(status.BridgeState{StateEvent: status.StateBadCredentials,
-				Error: "l2d-session", Message: err.Error()})
+			c.refused(err)
 			return
 		}
+		sessionUp(c.username, false)
 		wait := b.next(err)
 		c.log().Warn().Err(err).Dur("retry_in", wait).Msg("LeadToDeed is not answering")
-		c.login.BridgeState.Send(status.BridgeState{StateEvent: status.StateTransientDisconnect,
-			Error: "l2d-unreachable", Message: err.Error()})
+		c.setState(status.StateTransientDisconnect, "l2d-unreachable", err)
 		if !sleep(ctx, wait) {
 			return
 		}
 	}
 	c.loggedIn.Store(true)
 	sessionUp(c.username, true)
-	c.login.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
+	c.setState(status.StateConnected, "", nil)
 	c.applyNames(ctx)
 	go c.resyncAllowed(ctx)
 	go c.follow(ctx)
-	go c.keepInvited(ctx)
+	if c.conn.primary() == c {
+		go c.keepRooms(ctx)
+	}
 }
 
 func (c *Client) Disconnect() {
@@ -251,6 +259,12 @@ func (c *Client) IsThisUser(ctx context.Context, userID networkid.UserID) bool {
 }
 
 func (c *Client) GetCapabilities(ctx context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
+	file := &event.FileFeatures{
+		MimeTypes:        map[string]event.CapabilitySupportLevel{"*/*": event.CapLevelFullySupported},
+		Caption:          event.CapLevelFullySupported,
+		MaxCaptionLength: 4096,
+		MaxSize:          c.maxFileBytes(),
+	}
 	return &event.RoomFeatures{
 		MaxTextLength: 4096,
 		Edit:          event.CapLevelFullySupported,
@@ -259,6 +273,13 @@ func (c *Client) GetCapabilities(ctx context.Context, portal *bridgev2.Portal) *
 		ReactionCount: 1,
 		Reply:         event.CapLevelFullySupported,
 		ReadReceipts:  true,
+		File: event.FileFeatureMap{
+			event.CapabilityMsgType(event.MsgImage): file,
+			event.CapabilityMsgType(event.MsgVideo): file,
+			event.CapabilityMsgType(event.MsgAudio): file,
+			event.CapabilityMsgType(event.MsgFile):  file,
+			event.CapMsgVoice:                       file,
+		},
 	}
 }
 
@@ -310,9 +331,12 @@ func (c *Client) resyncAllowed(ctx context.Context) {
 	}
 }
 
-// keepInvited invites the relay users into every room of this login.
-func (c *Client) keepInvited(ctx context.Context) {
-	if len(c.cfg().InviteUsers) == 0 {
+// keepRooms keeps every room ready for the people without a login: the
+// invite_users are invited, and the relay login (bridge.relay, the first of
+// default_relays) is set, so they can write. Run by the primary login.
+func (c *Client) keepRooms(ctx context.Context) {
+	relay := c.relayLogin()
+	if len(c.cfg().InviteUsers) == 0 && relay == nil {
 		return
 	}
 	done := map[id.RoomID]bool{}
@@ -324,6 +348,12 @@ func (c *Client) keepInvited(ctx context.Context) {
 					continue
 				}
 				ok := true
+				if relay != nil && p.Relay == nil {
+					if err := p.SetRelay(ctx, relay); err != nil {
+						ok = false
+						c.log().Warn().Err(err).Stringer("room", p.MXID).Msg("Could not set the relay")
+					}
+				}
 				for _, u := range c.cfg().InviteUsers {
 					if err := c.conn.br.Bot.EnsureInvited(ctx, p.MXID, id.UserID(u)); err != nil {
 						ok = false
@@ -341,155 +371,12 @@ func (c *Client) keepInvited(ctx context.Context) {
 	}
 }
 
-// --- the feed ----------------------------------------------------------------
-
-// follow reads the feed for as long as the login runs. When the feed
-// cannot be read on (410: the inbox rebuilt it, or the cursor is too old),
-// it starts again from now and reconciles every room with the inbox for
-// the time it missed.
-func (c *Client) follow(ctx context.Context) {
-	meta := c.login.Metadata.(*UserLoginMetadata)
-	cursor := meta.Cursor
-	var b backoff
-	pause := func(err error, msg string) {
-		if ctx.Err() != nil {
-			return
-		}
-		sessionUp(c.username, false)
-		wait := b.next(err)
-		c.log().Warn().Err(err).Dur("retry_in", wait).Msg(msg)
-		sleep(ctx, wait)
+func (c *Client) relayLogin() *bridgev2.UserLogin {
+	rc := c.conn.br.Config.Relay
+	if !rc.Enabled || len(rc.DefaultRelays) == 0 {
+		return nil
 	}
-	for ctx.Err() == nil {
-		if cursor == "" {
-			cur, err := c.api().Cursor(ctx)
-			if err != nil {
-				pause(err, "Could not get a feed cursor")
-				continue
-			}
-			cursor = cur
-			c.saveCursor(ctx, meta, cursor)
-		}
-		c.reconcileIfMarked(ctx)
-		res, err := c.api().Changes(ctx, cursor, 25)
-		if errors.Is(err, ErrResync) {
-			missedFrom := time.UnixMilli(meta.CursorAt)
-			c.log().Warn().Time("missed_from", missedFrom).Msg("The feed cannot be read on from our cursor; starting from now")
-			cursor = ""
-			c.markReconcile(missedFrom, "resync")
-			continue
-		} else if err != nil {
-			pause(err, "Feed read failed")
-			continue
-		}
-		b.reset()
-		sessionUp(c.username, true)
-		feedRead(c.username)
-		for i := range res.Changes {
-			c.handleChange(ctx, &res.Changes[i])
-		}
-		if res.Cursor != "" && res.Cursor != cursor {
-			cursor = res.Cursor
-			c.saveCursor(ctx, meta, cursor)
-		}
-	}
-}
-
-func (c *Client) saveCursor(ctx context.Context, meta *UserLoginMetadata, cursor string) {
-	meta.Cursor, meta.CursorAt = cursor, time.Now().UnixMilli()
-	if err := c.saveLogin(ctx); err != nil {
-		c.log().Err(err).Msg("Could not save the feed cursor")
-	}
-}
-
-// markReconcile asks for the rooms to be reconciled with the inbox for
-// what happened from a time on (the earliest asked for wins).
-func (c *Client) markReconcile(from time.Time, why string) {
-	if from.IsZero() || time.Since(from) > 24*time.Hour {
-		from = time.Now().Add(-24 * time.Hour)
-	}
-	// Clocks and the feed's own delay: look a little further back.
-	from = from.Add(-time.Minute)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.reconcileFrom.IsZero() || from.Before(c.reconcileFrom) {
-		c.reconcileFrom = from
-	}
-	metricResyncs.WithLabelValues(c.username, why).Inc()
-}
-
-func (c *Client) reconcileIfMarked(ctx context.Context) {
-	c.mu.Lock()
-	from := c.reconcileFrom
-	c.mu.Unlock()
-	if from.IsZero() {
-		return
-	}
-	if err := c.reconcile(ctx, from); err != nil {
-		c.log().Warn().Err(err).Msg("Reconcile did not finish; trying again after the next feed read")
-		return
-	}
-	c.mu.Lock()
-	if c.reconcileFrom.Equal(from) {
-		c.reconcileFrom = time.Time{}
-	}
-	c.mu.Unlock()
-}
-
-// reconcile brings every room up to date with its conversation's newest
-// messages: what is new since from, and what changed since then on a
-// message the room has (an edit, a reaction, a delete). The usual upsert
-// does it; one with nothing new changes nothing.
-func (c *Client) reconcile(ctx context.Context, from time.Time) error {
-	tids, err := c.roomThreads(ctx)
-	if err != nil {
-		return fmt.Errorf("listing rooms: %w", err)
-	}
-	c.mu.Lock()
-	c.threads, c.rosters = map[int64]*Thread{}, map[int64]*Roster{} // may be stale
-	c.mu.Unlock()
-	limit := max(c.cfg().BackfillLimit, 50)
-	n := 0
-	for _, tid := range tids {
-		t, _, err := c.thread(ctx, tid)
-		if err != nil {
-			return fmt.Errorf("thread %d: %w", tid, err)
-		}
-		if !c.allowed(ctx, t) {
-			continue
-		}
-		msgs, _, err := c.api().Messages(ctx, tid, "", limit)
-		if err != nil {
-			return fmt.Errorf("thread %d messages: %w", tid, err)
-		}
-		for _, m := range msgs {
-			if skip(m) || changedAt(m).Before(from) {
-				continue
-			}
-			if time.UnixMilli(m.Ts).Before(from) && !c.known(ctx, msgID(m)) {
-				continue // older than the gap and never in the room: not ours to add
-			}
-			c.queueUpsert(t, m)
-			n++
-		}
-	}
-	c.log().Info().Int("rooms", len(tids)).Int("messages", n).Time("from", from).Msg("Reconciled the rooms with the inbox")
-	return nil
-}
-
-// changedAt is when a message last changed, as far as the bridge shows it.
-func changedAt(m *Message) time.Time {
-	at := m.Ts
-	if m.Edited != nil {
-		at = max(at, m.Edited.At)
-	}
-	if m.Deleted != nil {
-		at = max(at, m.Deleted.At)
-	}
-	for _, r := range m.Reactions {
-		at = max(at, r.Ts)
-	}
-	return time.UnixMilli(at)
+	return c.conn.br.GetCachedUserLoginByID(rc.DefaultRelays[0])
 }
 
 func (c *Client) thread(ctx context.Context, tid int64) (*Thread, *Roster, error) {
@@ -560,6 +447,7 @@ func (c *Client) handleChange(ctx context.Context, ch *Change) {
 		if json.Unmarshal(ch.Data, &m) != nil || m.ThreadID == 0 {
 			return
 		}
+		m.seq = ch.Seq
 		if c.cfg().number(m.NumberID) == nil {
 			metricMessages.WithLabelValues(m.NumberID, "filtered").Inc()
 			return
@@ -569,7 +457,7 @@ func (c *Client) handleChange(ctx context.Context, ch *Change) {
 			metricMessages.WithLabelValues(m.NumberID, "dropped").Inc()
 			c.log().Err(err).Int64("thread_id", m.ThreadID).Str("l2d_message_id", m.ID).
 				Msg("Could not look up a message's conversation; the rooms will be reconciled")
-			c.markReconcile(time.UnixMilli(min(m.Ts, time.Now().UnixMilli())), "lookup")
+			c.markReconcile(ctx, time.UnixMilli(min(m.Ts, time.Now().UnixMilli())), "lookup")
 			return
 		}
 		if !c.allowed(ctx, t) {
@@ -676,7 +564,7 @@ func reactionSig(m *Message) string {
 
 func metaOf(m *Message) *MessageMetadata {
 	return &MessageMetadata{RemoteID: m.ID, Sort: m.Sort, Text: m.Text, Deleted: m.Deleted != nil,
-		Reactions: reactionSig(m), Read: m.State == "read"}
+		Reactions: reactionSig(m), Read: m.State == "read", Seq: m.seq}
 }
 
 // convert is a message as Matrix shows it, without its file (attachFile).
@@ -706,7 +594,11 @@ func (c *Client) convertMessage(ctx context.Context, portal *bridgev2.Portal, in
 }
 
 // handleExisting turns the feed's "this message, as it is now" into what
-// changed since it was bridged: an edit, a delete, its reactions, read.
+// changed since it was bridged: an edit, a delete, its file arriving, its
+// reactions, read. An edit's own fields are saved with it (bridgev2 saves
+// the part it edits once the edit is sent), so an edit that is not made is
+// tried again on the next upsert; it is sent as the message's original
+// sender, as Matrix only honours those.
 func (c *Client) handleExisting(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, m *Message) (bridgev2.UpsertResult, error) {
 	part := existing[0]
 	meta, ok := part.Metadata.(*MessageMetadata)
@@ -714,23 +606,33 @@ func (c *Client) handleExisting(ctx context.Context, portal *bridgev2.Portal, in
 		meta = &MessageMetadata{}
 		part.Metadata = meta
 	}
+	if m.seq > 0 && m.seq < meta.Seq {
+		// An older state than the room's: a login behind the others.
+		return bridgev2.UpsertResult{}, nil
+	}
 	t, _, _ := c.thread(ctx, m.ThreadID)
 	if t == nil {
-		t = &Thread{ID: m.ThreadID}
+		t = &Thread{ID: m.ThreadID, NumberID: m.NumberID}
 	}
 	key := c.portalKey(m.ThreadID)
+	sender := c.senderOf(t, m)
+	editSender := sender
+	editSender.ForceEditOrigSender = true
 	var subs []bridgev2.RemoteEvent
-	// The file arrived since (the inbox was still fetching it).
-	fileArrived := storedFile(m) && meta.MediaURL == "" && portal != nil &&
-		c.uploadFile(ctx, intent, portal.MXID, m, meta) == nil
-	edit := func(newContent *event.MessageEventContent) {
+	edit := func(newContent *event.MessageEventContent, apply func(*MessageMetadata)) {
 		subs = append(subs, &simplevent.Message[*Message]{
-			EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventEdit, PortalKey: key, Sender: c.senderOf(t, m),
+			EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventEdit, PortalKey: key, Sender: editSender,
 				Timestamp: time.Now()},
 			Data:          m,
 			ID:            part.ID,
 			TargetMessage: part.ID,
 			ConvertEditFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, m *Message) (*bridgev2.ConvertedEdit, error) {
+				em, _ := existing[0].Metadata.(*MessageMetadata)
+				if em == nil {
+					em = &MessageMetadata{}
+					existing[0].Metadata = em
+				}
+				apply(em)
 				return &bridgev2.ConvertedEdit{ModifiedParts: []*bridgev2.ConvertedEditPart{{
 					Part: existing[0], Type: event.EventMessage, Content: newContent,
 				}}}, nil
@@ -739,21 +641,35 @@ func (c *Client) handleExisting(ctx context.Context, portal *bridgev2.Portal, in
 	}
 	switch {
 	case m.Deleted != nil && !meta.Deleted:
-		meta.Deleted = true
 		if c.cfg().redactDeleted() {
+			meta.Deleted = true
 			subs = append(subs, &simplevent.MessageRemove{
-				EventMeta:     simplevent.EventMeta{Type: bridgev2.RemoteEventMessageRemove, PortalKey: key, Sender: c.senderOf(t, m)},
+				EventMeta:     simplevent.EventMeta{Type: bridgev2.RemoteEventMessageRemove, PortalKey: key, Sender: sender},
 				TargetMessage: part.ID,
 			})
 		} else {
-			edit(deletedContent(m))
+			edit(deletedContent(m), func(em *MessageMetadata) { em.Deleted = true })
 		}
-	case m.Deleted == nil && (m.Text != meta.Text || fileArrived):
-		meta.Text = m.Text
-		if meta.MediaURL != "" && m.Media != nil {
-			edit(mediaContent(m, meta.MediaURL, meta.MediaFile))
-		} else {
-			edit(content(m))
+	case m.Deleted == nil:
+		url, file, arrived := meta.MediaURL, meta.MediaFile, false
+		if storedFile(m) && url == "" && !meta.MediaFailed && portal != nil {
+			got := &MessageMetadata{}
+			switch err := c.uploadFile(ctx, intent, portal.MXID, m, got); {
+			case err == nil:
+				url, file, arrived = got.MediaURL, got.MediaFile, true
+			case permanent(err):
+				meta.MediaFailed = true
+				c.log().Warn().Err(err).Str("l2d_message_id", m.ID).Msg("The file stays a line")
+			default:
+				c.log().Warn().Err(err).Str("l2d_message_id", m.ID).Msg("The file is not here yet; trying again on its next change")
+			}
+		}
+		if m.Text != meta.Text || arrived {
+			ct := content(m)
+			if url != "" && m.Media != nil {
+				ct = mediaContent(m, url, file)
+			}
+			edit(ct, func(em *MessageMetadata) { em.Text, em.MediaURL, em.MediaFile = m.Text, url, file })
 		}
 	}
 	if sig := reactionSig(m); sig != meta.Reactions {
@@ -768,6 +684,7 @@ func (c *Client) handleExisting(ctx context.Context, portal *bridgev2.Portal, in
 		})
 	}
 	meta.RemoteID, meta.Sort = m.ID, m.Sort
+	meta.Seq = max(meta.Seq, m.seq)
 	return bridgev2.UpsertResult{SubEvents: subs, SaveParts: true}, nil
 }
 
@@ -825,7 +742,9 @@ func (c *Client) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) (*bri
 		Name:        ptr.Ptr(firstOf(t.Title, t.ContactName, t.Phone)),
 		Topic:       ptr.Ptr(fmt.Sprintf("LeadToDeed %s · %s · thread %d", c.cfg().Tenant, t.NumberID, t.ID)),
 		CanBackfill: true,
-		Members:     &bridgev2.ChatMemberList{IsFull: true},
+		// Not the full list: whoever else is in the room (other logins'
+		// people, the invite_users, the ghosts of the team who wrote) stays.
+		Members: &bridgev2.ChatMemberList{},
 	}
 	if !t.IsGroup && t.Phone != "" {
 		other := phoneID(t.Phone)
@@ -846,20 +765,29 @@ func (c *Client) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) (*bri
 	return info, nil
 }
 
-// baseMembers are in every room: the login, and the puppets from the start
-// (joined by double puppeting), so their messages in the backfill can be
-// posted as them.
+// baseMembers are in every room: the logins and the puppets.
 func (c *Client) baseMembers() []bridgev2.ChatMember {
-	members := []bridgev2.ChatMember{{
-		EventSender: bridgev2.EventSender{IsFromMe: true, SenderLogin: c.login.ID, Sender: c.myID()},
-		Membership:  event.MembershipJoin,
-		PowerLevel:  ptr.Ptr(50),
-	}}
-	for _, pc := range c.cfg().Puppets {
-		members = append(members, bridgev2.ChatMember{
-			EventSender: bridgev2.EventSender{SenderLogin: loginID(pc.Username), Sender: teamID(pc.Username)},
+	var members []bridgev2.ChatMember
+	add := func(username string) {
+		m := bridgev2.ChatMember{
+			EventSender: bridgev2.EventSender{SenderLogin: loginID(username), Sender: teamID(username)},
 			Membership:  event.MembershipJoin,
-		})
+		}
+		if username == c.username {
+			m.EventSender.IsFromMe, m.PowerLevel = true, ptr.Ptr(50)
+		}
+		members = append(members, m)
+	}
+	add(c.username)
+	for _, lc := range c.cfg().Logins {
+		if lc.Username != c.username {
+			add(lc.Username)
+		}
+	}
+	for _, pc := range c.cfg().Puppets {
+		if pc.Username != c.username && c.cfg().login(pc.Username) == nil {
+			add(pc.Username)
+		}
 	}
 	return members
 }
@@ -956,11 +884,15 @@ func (c *Client) HandleMatrixEdit(ctx context.Context, msg *bridgev2.MatrixEdit)
 	if err != nil {
 		return err
 	}
-	if err = c.api().Edit(ctx, tid, remoteID(msg.EditTarget), msg.Content.Body); err != nil {
+	text := msg.Content.Body
+	if ct := msg.Content; ct.FileName != "" && ct.Body == ct.FileName {
+		text = "" // a file's caption taken off
+	}
+	if err = c.api().Edit(ctx, tid, remoteID(msg.EditTarget), text); err != nil {
 		return err
 	}
 	if meta, ok := msg.EditTarget.Metadata.(*MessageMetadata); ok && meta != nil {
-		meta.Text = msg.Content.Body
+		meta.Text = text
 	}
 	return nil
 }

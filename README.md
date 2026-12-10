@@ -41,8 +41,8 @@ written there starts the WhatsApp chat, after which the room moves onto it.
 Matrix (a conversation with a room stays bridged). Nothing on other numbers.
 
 **When the inbox is away**: requests are tried again with backoff, honouring `Retry-After`; after
-a gap in the feed every room is reconciled with the inbox, so nothing in between is lost
-([operations](docs/operations.md#when-the-inbox-is-away)). Prometheus metrics with
+a gap in the feed the rooms are reconciled with each conversation's newest messages
+([operations](docs/operations.md#when-the-inbox-is-away) says how far that reaches). Prometheus metrics with
 `metrics.listen` ([operations](docs/operations.md#metrics-and-alerts)).
 
 ## The inbox's apps API: what bites

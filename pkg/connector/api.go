@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -120,6 +121,11 @@ type Message struct {
 	Reactions []Reacted `json:"reactions"`
 	Edited    *Edited   `json:"edited"`
 	Deleted   *Deleted  `json:"deleted"`
+	// When the inbox stored it (later than ts when a phone was offline).
+	CreatedAt time.Time `json:"created_at"`
+
+	// The feed's place of the change this came in (0: not from the feed).
+	seq int64
 }
 
 type Change struct {
@@ -154,8 +160,10 @@ func (e *apiError) Error() string { return fmt.Sprintf("HTTP %d: %s", e.Status, 
 // refresh token that replaces itself on every use. save is called with each
 // rotated refresh token so a restart does not hold a dead one.
 type Session struct {
-	cfg     *Config
-	http    *http.Client
+	cfg  *Config
+	http *http.Client
+	// For files, which take longer than a request should.
+	bulk    *http.Client
 	version string
 
 	// With cfg.JWT.Secret the session signs tenant tokens for this person
@@ -199,7 +207,15 @@ func (s *Session) do(ctx context.Context, method, base, path string, body any, a
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
-	return s.http.Do(req)
+	return s.client(path).Do(req)
+}
+
+func (s *Session) client(path string) *http.Client {
+	p, _, _ := strings.Cut(path, "?")
+	if s.bulk != nil && (strings.Contains(p, "/blobs/") || strings.HasSuffix(p, "/media")) {
+		return s.bulk
+	}
+	return s.http
 }
 
 func decode(resp *http.Response, into any) error {
@@ -225,8 +241,18 @@ func decode(resp *http.Response, into any) error {
 		raw.data = data
 		return nil
 	}
-	return json.NewDecoder(resp.Body).Decode(into)
+	if err := json.NewDecoder(resp.Body).Decode(into); err != nil {
+		return &decodeError{err}
+	}
+	return nil
 }
+
+// decodeError is an answer that is not what the contract says: trying
+// again would not change it.
+type decodeError struct{ err error }
+
+func (e *decodeError) Error() string { return "reading the answer: " + e.err.Error() }
+func (e *decodeError) Unwrap() error { return e.err }
 
 // rawBody takes an answer's bytes as they are, up to max.
 type rawBody struct {
@@ -250,6 +276,10 @@ func (s *Session) access(ctx context.Context) (string, error) {
 		s.accessToken, s.accessExpires = signTenantJWT(s.cfg.JWT.Secret, s.cfg.JWT.Audience, s.username, s.email, ttl), time.Now().Add(ttl)
 		return s.accessToken, nil
 	}
+	// A refresh rotates the token: done on a context of its own, so a
+	// shutdown cannot cut it between the rotation and saving the new one.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
 	resp, err := s.do(ctx, http.MethodPost, s.cfg.IdentityURL, "/v1/native/token", map[string]any{
 		"grant_type":    "refresh_token",
 		"client_id":     s.cfg.ClientID,
@@ -335,14 +365,40 @@ func (s *Session) Me(ctx context.Context) (map[string]any, error) {
 	return out, err
 }
 
-// Cursor is a fresh place in the feed: the first page of the snapshot
-// carries it, and the rest of the snapshot is not needed.
-func (s *Session) Cursor(ctx context.Context) (string, error) {
-	var out struct {
-		Cursor string `json:"cursor"`
+// Snapshot is a fresh place in the feed, with the first page of the
+// snapshot it comes with: the most recent conversations and their newest
+// messages when full, else as little as the inbox gives.
+type Snapshot struct {
+	Cursor   string
+	Threads  []*Thread
+	Messages []*Message
+}
+
+func (s *Session) Snapshot(ctx context.Context, full bool) (*Snapshot, error) {
+	path := "/sync"
+	if !full {
+		path += "?limit=1&messages_per_thread=1"
 	}
-	err := s.api(ctx, http.MethodGet, "/sync", nil, &out)
-	return out.Cursor, err
+	var out struct {
+		Cursor   string `json:"cursor"`
+		Snapshot struct {
+			Threads  []*Thread  `json:"threads"`
+			Messages []*Message `json:"messages"`
+		} `json:"snapshot"`
+	}
+	if err := s.api(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &Snapshot{Cursor: out.Cursor, Threads: out.Snapshot.Threads, Messages: out.Snapshot.Messages}, nil
+}
+
+// Cursor is a fresh place in the feed.
+func (s *Session) Cursor(ctx context.Context) (string, error) {
+	snap, err := s.Snapshot(ctx, false)
+	if err != nil {
+		return "", err
+	}
+	return snap.Cursor, nil
 }
 
 func (s *Session) Changes(ctx context.Context, cursor string, wait int) (*syncResponse, error) {

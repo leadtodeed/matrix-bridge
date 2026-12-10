@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -24,6 +25,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	up "go.mau.fi/util/configupgrade"
 	"gopkg.in/yaml.v3"
+	"maunium.net/go/mautrix/bridgev2/status"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
@@ -48,6 +50,22 @@ type harness struct {
 
 	mu      sync.Mutex
 	bridged map[networkid.MessageID]bool
+	states  []status.BridgeStateEvent
+}
+
+func (h *harness) lastState() status.BridgeStateEvent {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.states) == 0 {
+		return ""
+	}
+	return h.states[len(h.states)-1]
+}
+
+func (h *harness) sawState(st status.BridgeStateEvent) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Contains(h.states, st)
 }
 
 func TestMain(m *testing.M) {
@@ -103,6 +121,11 @@ func newHarness(t *testing.T, tweak func(*Config)) *harness {
 	}
 	h.client.hasRoom = func(context.Context, networkid.PortalKey) bool { return false }
 	h.client.saveLogin = func(context.Context) error { return nil }
+	h.client.sendState = func(bs status.BridgeState) {
+		h.mu.Lock()
+		h.states = append(h.states, bs.StateEvent)
+		h.mu.Unlock()
+	}
 	h.client.roomThreads = func(context.Context) ([]int64, error) { return []int64{h.direct.Id}, nil }
 	h.client.known = func(_ context.Context, id networkid.MessageID) bool {
 		h.mu.Lock()
@@ -299,6 +322,13 @@ func TestExistingMessageDiff(t *testing.T) {
 	if got := kinds(res); len(got) != 1 || got[0] != bridgev2.RemoteEventEdit {
 		t.Fatalf("edit: %v", got)
 	}
+	if e := res.SubEvents[0].(*simplevent.Message[*Message]); !e.Sender.ForceEditOrigSender {
+		t.Fatal("an edit must be sent as the message's original sender")
+	}
+	if part.Metadata.(*MessageMetadata).Text != "original" {
+		t.Fatal("an edit's text is saved with the edit, not before it is made")
+	}
+	editContent(t, res.SubEvents[0], part) // bridgev2 makes it
 	reacted := edited
 	reacted.Reactions = []Reacted{{Reactor: "447700900001@c.us", Emoji: "❤️"}}
 	res, _ = h.client.handleExisting(ctx, nil, nil, []*database.Message{part}, &reacted)
@@ -311,7 +341,7 @@ func TestExistingMessageDiff(t *testing.T) {
 	if got := kinds(res); len(got) != 1 || got[0] != bridgev2.RemoteEventEdit {
 		t.Fatalf("a delete is marked by default: %v", got)
 	}
-	marked := editContent(t, res.SubEvents[0])
+	marked := editContent(t, res.SubEvents[0], part)
 	if !strings.Contains(marked.Body, "Deleted") || !strings.Contains(marked.Body, "changed") || !strings.Contains(marked.FormattedBody, "<del>changed</del>") {
 		t.Fatalf("marked: %+v", marked)
 	}
@@ -336,14 +366,18 @@ func TestExistingMessageDiff(t *testing.T) {
 	}
 }
 
-// editContent is what an edit event makes the message.
-func editContent(t *testing.T, evt bridgev2.RemoteEvent) *event.MessageEventContent {
+// editContent is what an edit event makes the message, made on part
+// (nil: a throwaway) as bridgev2 would.
+func editContent(t *testing.T, evt bridgev2.RemoteEvent, part *database.Message) *event.MessageEventContent {
 	t.Helper()
 	e, ok := evt.(*simplevent.Message[*Message])
 	if !ok || e.ConvertEditFunc == nil {
 		t.Fatalf("not an edit: %T", evt)
 	}
-	ce, err := e.ConvertEditFunc(context.Background(), nil, nil, []*database.Message{{}}, e.Data)
+	if part == nil {
+		part = &database.Message{}
+	}
+	ce, err := e.ConvertEditFunc(context.Background(), nil, nil, []*database.Message{part}, e.Data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -519,7 +553,10 @@ test_numbers: ["+447700900001"]
 		}
 		return c
 	}
-	c := upgrade(old)
+	c := upgrade(old + "user_agent: l2d-matrix-bridge/0.1\n")
+	if c.UserAgent != "" {
+		t.Fatalf("0.x's example user agent gives way to the versioned default, got %q", c.UserAgent)
+	}
 	if len(c.Numbers) != 1 || c.Numbers[0].ID != "wa-s2" || len(c.Numbers[0].AllowedThreads) != 2 ||
 		c.Numbers[0].AllowedThreads[1] != 4081 || c.Numbers[0].TestNumbers[0] != "+447700900001" || c.Tenant != "acme" {
 		t.Fatalf("upgraded: %+v", c.Numbers)
@@ -538,8 +575,9 @@ func TestValidateConfig(t *testing.T) {
 	bad := good
 	bad.Numbers = []NumberConfig{{ID: "wa-s1"}, {ID: "wa-s1"}, {ID: "a/b"}}
 	bad.Logins = []LoginConfig{{Username: "alice", Number: "wa-s9"}}
+	bad.BackfillLimit = 500
 	err := (&Connector{Cfg: bad}).ValidateConfig()
-	for _, want := range []string{"wa-s1 twice", `"a/b"`, "wa-s9"} {
+	for _, want := range []string{"wa-s1 twice", `"a/b"`, "wa-s9", "backfill_limit"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("want %q in %v", want, err)
 		}
@@ -602,14 +640,14 @@ func TestFilesFromWhatsApp(t *testing.T) {
 	if len(res.SubEvents) != 1 {
 		t.Fatalf("the file arriving is one edit, got %d events", len(res.SubEvents))
 	}
-	ct = editContent(t, res.SubEvents[0])
+	ct = editContent(t, res.SubEvents[0], part)
 	if ct.MsgType != event.MsgAudio || ct.MSC3245Voice == nil || string(fm.uploads[ct.URL]) != string(voice) {
 		t.Fatalf("the edit is the voice note: %+v", ct)
 	}
 	// A new caption keeps the file.
 	evt.Data.Text = "with words"
 	res, _ = evt.HandleExistingFunc(ctx, portal, fm, []*database.Message{part}, evt.Data)
-	if ct = editContent(t, res.SubEvents[0]); ct.MsgType != event.MsgAudio || ct.Body != "with words" || ct.URL == "" {
+	if ct = editContent(t, res.SubEvents[0], part); ct.MsgType != event.MsgAudio || ct.Body != "with words" || ct.URL == "" {
 		t.Fatalf("caption edit: %+v", ct)
 	}
 }
@@ -675,5 +713,153 @@ func TestSeveralLoginsAgreeOnSenders(t *testing.T) {
 	reqs := h.fake.Requests()
 	if last := reqs[len(reqs)-1]; last.Sub != "bob" {
 		t.Fatalf("bob's send was signed as %q", last.Sub)
+	}
+}
+
+func TestFilesCanBeSentFromMatrix(t *testing.T) {
+	h := newHarness(t, nil)
+	caps := h.client.GetCapabilities(context.Background(), nil)
+	for _, mt := range []event.CapabilityMsgType{"m.image", "m.video", "m.audio", "m.file", event.CapMsgVoice} {
+		if f := caps.File[mt]; f == nil || f.MaxSize != defaultMaxFileBytes || f.Caption != event.CapLevelFullySupported {
+			t.Fatalf("bridgev2 refuses %s without its capability: %+v", mt, f)
+		}
+	}
+}
+
+func TestAnOlderStateIsNotApplied(t *testing.T) {
+	h := newHarness(t, nil)
+	part := &database.Message{ID: "wa-s1/x", Metadata: &MessageMetadata{Text: "new", Seq: 10}}
+	stale := &Message{ID: "x", ThreadID: h.direct.Id, NumberID: numberID, Text: "old", seq: 9}
+	if res, _ := h.client.handleExisting(context.Background(), nil, nil, []*database.Message{part}, stale); len(res.SubEvents) != 0 || res.SaveParts {
+		t.Fatalf("a login behind the others must not undo newer state: %+v", res)
+	}
+	stale.seq = 11
+	if res, _ := h.client.handleExisting(context.Background(), nil, nil, []*database.Message{part}, stale); len(res.SubEvents) != 1 {
+		t.Fatalf("a newer one is: %+v", res)
+	}
+}
+
+func TestOversizedFileIsAskedForOnce(t *testing.T) {
+	h := newHarness(t, func(c *Config) { c.MaxFileBytes = 4 })
+	ctx := context.Background()
+	in := h.fake.ReceiveFile(h.direct.Id, fakel2d.Message{}, "big.mp4", "video/mp4", []byte("far more than four bytes"))
+	_ = h.fake.Update(h.direct.Id, in.Id, func(m *fakel2d.Message) { m.Media.Size = 0 }) // "not known"
+	msgs := h.fake.Messages(h.direct.Id)
+	m := &Message{ID: in.Id, ThreadID: h.direct.Id, NumberID: numberID, Kind: "video",
+		Media: &Media{State: "stored", Name: "big.mp4", Mimetype: "video/mp4", Size: msgs[len(msgs)-1].Media.Size}}
+	portal := &bridgev2.Portal{Portal: &database.Portal{MXID: "!room:example.com"}}
+	cm, err := h.client.convertMessage(ctx, portal, &fakeMatrix{}, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := cm.Parts[0].DBMetadata.(*MessageMetadata)
+	if got := h.fake.Hits("/media"); got != 1 || !meta.MediaFailed || cm.Parts[0].Content.MsgType != event.MsgText {
+		t.Fatalf("asked %d times, failed for good %v, content %+v", got, meta.MediaFailed, cm.Parts[0].Content)
+	}
+	part := &database.Message{ID: msgID(m), Metadata: meta}
+	_, _ = h.client.handleExisting(ctx, portal, &fakeMatrix{}, []*database.Message{part}, m)
+	if got := h.fake.Hits("/media"); got != 1 {
+		t.Fatalf("a file that will not come is not asked for again on the message's next change: %d", got)
+	}
+}
+
+func TestReconcile(t *testing.T) {
+	const newcomer = "+447700900321"
+	h := newHarness(t, func(c *Config) { c.Numbers[0].TestNumbers = []string{newcomer} })
+	ctx := context.Background()
+	gap := time.Now().Add(-time.Hour)
+	before := time.Now().Add(-2 * time.Hour)
+
+	known := h.fake.Receive(h.direct.Id, fakel2d.Message{Text: "in the room", Ts: before.UnixMilli(), CreatedAt: before,
+		Reactions: []fakel2d.Reaction{{Emoji: "👍", Reactor: "447700900001@c.us", Ts: before.UnixMilli()}}})
+	h.bridged[waID(numberID, known.Id)] = true
+	_ = h.fake.Update(h.direct.Id, known.Id, func(m *fakel2d.Message) { m.Reactions = []fakel2d.Reaction{} }) // taken off in the gap
+	old := h.fake.Receive(h.direct.Id, fakel2d.Message{Text: "before the room", Ts: before.UnixMilli(), CreatedAt: before})
+	late := h.fake.Receive(h.direct.Id, fakel2d.Message{Text: "from a phone that was offline", Ts: before.UnixMilli()})
+	fresh := h.fake.Receive(h.direct.Id, fakel2d.Message{Text: "in the gap"})
+	started := h.fake.AddThread(fakel2d.Thread{Phone: newcomer, ChatId: "447700900321@c.us"})
+	first := h.fake.Receive(started.Id, fakel2d.Message{Text: "a conversation begun in the gap"})
+	h.client.roomThreads = func(context.Context) ([]int64, error) { return []int64{h.direct.Id, 424242}, nil } // 424242: no more
+
+	snap, err := h.client.api().Snapshot(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed, err := h.client.reconcile(ctx, gap, nil, snap)
+	if err != nil || len(failed) != 0 {
+		t.Fatalf("a room that is no more is skipped, not retried: %v %v", failed, err)
+	}
+	var evts []bridgev2.RemoteEvent
+	for len(h.events) > 0 {
+		evts = append(evts, <-h.events)
+	}
+	for _, m := range []fakel2d.Message{known, late, fresh, first} {
+		if !upserted(evts, waID(m.NumberId, m.Id)) {
+			t.Errorf("%q was not reconciled", m.Text)
+		}
+	}
+	if upserted(evts, waID(numberID, old.Id)) {
+		t.Error("a message older than the gap that the room never had is not added")
+	}
+}
+
+func TestReconcileRetriesWhatFailed(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	h.client.markReconcile(ctx, time.Now().Add(-time.Hour), "test")
+	if h.client.readMeta().ReconcileFrom == 0 {
+		t.Fatal("a reconcile asked for is kept with the login, for a restart")
+	}
+	h.fake.FailNext(fmt.Sprintf("/threads/%d", h.direct.Id), 4, http.StatusServiceUnavailable, "")
+	h.client.reconcileIfDue(ctx, nil)
+	if !h.client.reconcilePending() || !h.client.reconcileRooms[h.direct.Id] {
+		t.Fatal("the room that failed is kept to try again")
+	}
+	h.client.reconcileIfDue(ctx, nil) // not due yet: backing off
+	if h.fake.Failed() != 4 {
+		t.Fatalf("tried again at once: %d failures answered", h.fake.Failed())
+	}
+	time.Sleep(150 * time.Millisecond)
+	h.client.reconcileIfDue(ctx, nil)
+	if h.client.reconcilePending() || h.client.readMeta().ReconcileFrom != 0 {
+		t.Fatal("done once the room could be read")
+	}
+}
+
+func TestStateFollowsTheSession(t *testing.T) {
+	h := newHarness(t, nil)
+	h.fake.FailNext("/sync", -1, http.StatusServiceUnavailable, "")
+	h.follow()
+	waitFor(t, func() bool { return h.sawState(status.StateTransientDisconnect) })
+	h.fake.Heal()
+	waitFor(t, func() bool { return h.lastState() == status.StateConnected })
+
+	h.fake.FailNext("/sync", -1, http.StatusUnauthorized, "")
+	h.fake.Receive(h.other.Id, fakel2d.Message{Text: "ends the long poll"})
+	waitFor(t, func() bool { return h.lastState() == status.StateBadCredentials })
+	if h.client.IsLoggedIn() {
+		t.Fatal("a refused session is not logged in")
+	}
+}
+
+func TestOtherPeopleStayInTheRoom(t *testing.T) {
+	h := newHarness(t, func(c *Config) {
+		c.Logins = append(c.Logins, LoginConfig{MXID: "@bob:example.com", Username: "bob"})
+	})
+	info, err := h.client.GetChatInfo(context.Background(), &bridgev2.Portal{Portal: &database.Portal{PortalKey: h.client.portalKey(h.direct.Id)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Members.IsFull {
+		t.Fatal("a full member list makes bridgev2 kick everybody not on it")
+	}
+	var logins []networkid.UserLoginID
+	for _, m := range info.Members.Members {
+		if m.SenderLogin != "" {
+			logins = append(logins, m.SenderLogin)
+		}
+	}
+	if !slices.Contains(logins, loginID("alice")) || !slices.Contains(logins, loginID("bob")) {
+		t.Fatalf("every login is a member: %v", logins)
 	}
 }

@@ -95,7 +95,9 @@ func (c *Client) attachFile(ctx context.Context, uploader bridgev2.MatrixAPI, ro
 	meta := part.DBMetadata.(*MessageMetadata)
 	if meta.MediaURL == "" {
 		if err := c.uploadFile(ctx, uploader, room, m, meta); err != nil {
-			c.log().Warn().Err(err).Str("l2d_message_id", m.ID).Msg("The file stays a line")
+			// When it may still come, the message's next change tries again.
+			meta.MediaFailed = permanent(err)
+			c.log().Warn().Err(err).Str("l2d_message_id", m.ID).Bool("for_good", meta.MediaFailed).Msg("The file stays a line")
 			return
 		}
 	}
@@ -162,7 +164,7 @@ func (c *Client) sendFile(ctx context.Context, msg *bridgev2.MatrixMessage, tid 
 	if err != nil {
 		return nil, nil, err
 	}
-	return sent, &MessageMetadata{Text: caption, MediaURL: ct.URL, MediaFile: ct.File}, nil
+	return sent, &MessageMetadata{Text: caption, MediaURL: uri, MediaFile: ct.File}, nil
 }
 
 // deletedContent is how a message deleted for everyone stays in the room

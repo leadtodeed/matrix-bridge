@@ -57,6 +57,7 @@ type Fake struct {
 	requests []Request
 	failures []*failure
 	failed   int
+	hits     map[string]int    // requests, by "METHOD /path"
 	blobs    map[string][]byte // uploaded, by sha256
 	files    map[string][]byte // a message's file, by message id
 
@@ -81,6 +82,7 @@ func New(tenant, numberID, number string) *Fake {
 		rosters:  map[int64]*Roster{},
 		messages: map[int64][]*Message{},
 		blobs:    map[string][]byte{},
+		hits:     map[string]int{},
 		files:    map[string][]byte{},
 		nextID:   1000,
 		// L2D's document makes a delete's key a oneOf whose shapes overlap
@@ -118,6 +120,20 @@ func (f *Fake) FailNext(path string, n, status int, retryAfter string) {
 	f.failures = append(f.failures, &failure{path: path, n: n, status: status, retryAfter: retryAfter})
 }
 
+// Hits is how many requests reached the fake whose "METHOD /path"
+// contains s.
+func (f *Fake) Hits(s string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for k, v := range f.hits {
+		if strings.Contains(k, s) {
+			n += v
+		}
+	}
+	return n
+}
+
 // Heal ends every failure FailNext set.
 func (f *Fake) Heal() {
 	f.mu.Lock()
@@ -135,6 +151,7 @@ func (f *Fake) Failed() int {
 func (f *Fake) failing(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
+		f.hits[r.Method+" "+r.URL.Path]++
 		var hit *failure
 		for _, fl := range f.failures {
 			if fl.n != 0 && strings.Contains(r.URL.Path, fl.path) {

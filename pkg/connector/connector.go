@@ -15,6 +15,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/bridgev2/status"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
@@ -163,7 +164,7 @@ func (c *Connector) GetName() bridgev2.BridgeName {
 	}
 }
 
-func (c *Connector) GetBridgeInfoVersion() (info, capabilities int) { return 1, 1 }
+func (c *Connector) GetBridgeInfoVersion() (info, capabilities int) { return 1, 2 }
 
 func (c *Connector) GetCapabilities() *bridgev2.NetworkGeneralCapabilities {
 	return &bridgev2.NetworkGeneralCapabilities{}
@@ -181,6 +182,8 @@ type UserLoginMetadata struct {
 	// When the cursor was last moved on (Unix ms): what a 410 missed is
 	// from here.
 	CursorAt int64 `json:"cursor_at,omitempty"`
+	// A reconcile asked for and not done yet, from then (Unix ms).
+	ReconcileFrom int64 `json:"reconcile_from,omitempty"`
 }
 
 // MessageMetadata is what a message said when it was last bridged, so an
@@ -192,6 +195,10 @@ type MessageMetadata struct {
 	Deleted   bool   `json:"deleted,omitempty"`
 	Reactions string `json:"reactions,omitempty"`
 	Read      bool   `json:"read,omitempty"`
+	// The feed's place of the last change applied: an older one is not.
+	Seq int64 `json:"seq,omitempty"`
+	// The file could not be bridged and will not be (too large, gone).
+	MediaFailed bool `json:"media_failed,omitempty"`
 	// The file in Matrix, once it is there.
 	MediaURL  id.ContentURIString      `json:"media_url,omitempty"`
 	MediaFile *event.EncryptedFileInfo `json:"media_file,omitempty"`
@@ -222,6 +229,7 @@ func (c *Connector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin
 		return err == nil && p != nil && p.MXID != ""
 	}
 	cl.saveLogin = login.Save
+	cl.sendState = func(bs status.BridgeState) { login.BridgeState.Send(bs) }
 	cl.roomThreads = func(ctx context.Context) ([]int64, error) {
 		portals, err := c.br.GetAllPortalsWithMXID(ctx)
 		if err != nil {
@@ -256,10 +264,13 @@ func (c *Connector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin
 		cfg:          &c.Cfg,
 		version:      c.Version,
 		http:         &http.Client{Timeout: 60 * time.Second},
+		bulk:         &http.Client{Timeout: 15 * time.Minute},
 		username:     meta.Username,
 		email:        email,
 		refreshToken: meta.RefreshToken,
 		save: func(ctx context.Context, token string) error {
+			cl.metaMu.Lock()
+			defer cl.metaMu.Unlock()
 			meta.RefreshToken = token
 			return login.Save(ctx)
 		},

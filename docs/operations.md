@@ -61,9 +61,10 @@ keeps the rotated token in its database. After `handoff` the helper refuses to r
 token used again after it was rotated ends the whole session. The session is listed on the
 person's account as "Matrix bridge" and can be revoked there.
 
-If the inbox refuses a session (401/403, or a refused refresh), the login goes to
-`BAD_CREDENTIALS` and stops; it needs a new session (or the right secret) and a restart. Anything
-else (no answer, 429, 5xx) is waited out with backoff.
+If the inbox refuses a session (401/403, or a refused refresh), at sign-in or later, the login
+goes to `BAD_CREDENTIALS` and stops; it needs a new session (or the right secret) and a restart.
+Anything else (no answer, 429, 5xx) is waited out with backoff, the login reported
+`TRANSIENT_DISCONNECT` while it lasts and `CONNECTED` once the inbox answers again.
 
 ## Secrets
 
@@ -124,11 +125,17 @@ minutes (or a `Retry-After` up to fifteen). Every write is safe to repeat: a sen
 `local_id`, which the inbox takes once.
 
 If the feed cannot be read on afterwards (410: the inbox rebuilt it, or the cursor is too old),
-the bridge takes a fresh cursor and reconciles every room with its conversation's newest messages
-(`backfill_limit`, at least 50) from the time of its last cursor: what is new is posted, and
-edits, reactions and deletes made in the gap are applied to the messages the room has. The same
-happens after a change whose conversation could not be looked up. A gap longer than a day is
-reconciled for its last day only.
+the bridge takes a fresh cursor and reconciles its rooms from the time of its last cursor. For
+each room it reads the conversation's newest messages (`backfill_limit`, at least 50): what
+reached the inbox in the gap is posted, and every message the room has is brought up to date
+(edits, reactions added or taken off, deletes, read). A bridged conversation that began in the
+gap gets its room from the snapshot the fresh cursor comes with (the most recent conversations).
+The same happens after a change whose conversation could not be looked up. A room that cannot
+be read is tried again with backoff; one whose conversation is gone, or no longer readable by
+the login, is left. A reconcile not finished survives a restart.
+
+How far it reaches: the newest `backfill_limit` (at least 50) messages of a conversation, and a
+gap's last day. Older changes than that are not brought over.
 
 ## Upgrading from 0.x
 
@@ -153,5 +160,11 @@ reconciled for its last day only.
 - **Read receipts**: the contact's "read" in 1:1 chats only; Matrix read marks mark the
   conversation read in the inbox.
 - **Each login reads the feed**: N logins are N long polls, and the same change is handled N
-  times (the bridge posts it once).
+  times. It is posted once, and a login behind the others does not undo newer state (each
+  message keeps the feed's place of the last change applied to it).
+- **Edits and deletes from the inbox** are made as the message's original sender, as Matrix
+  only honours those: for a message sent from Matrix by somebody without double puppeting (a
+  relay user, say), the inbox's edit or delete mark cannot be shown.
+- **Group members** who leave a WhatsApp group stay in its room; rooms are never emptied of
+  people the bridge did not put there.
 - **End-to-bridge encryption** (`encryption`) is bridgev2's and is not tested with this bridge.

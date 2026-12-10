@@ -48,7 +48,9 @@ func (b *backoff) reset() { b.n = 0 }
 // transient is a failure worth trying again: a dropped connection, the
 // inbox restarting or shedding load. Not a refusal, nor a 410.
 func transient(err error) bool {
-	if err == nil || errors.Is(err, ErrResync) || errors.Is(err, context.Canceled) {
+	var de *decodeError
+	if err == nil || errors.Is(err, ErrResync) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, errTooLarge) || errors.As(err, &de) {
 		return false
 	}
 	var ae *apiError
@@ -72,6 +74,22 @@ func unauthorized(err error) bool {
 	}
 	return ae.Status == http.StatusUnauthorized || ae.Status == http.StatusForbidden ||
 		(ae.Status == http.StatusBadRequest && ae.refresh)
+}
+
+// permanent is a file that will not come however often it is asked for.
+func permanent(err error) bool {
+	if errors.Is(err, errTooLarge) {
+		return true
+	}
+	var ae *apiError
+	if errors.As(err, &ae) {
+		switch ae.Status {
+		case http.StatusNotFound, http.StatusGone, http.StatusRequestEntityTooLarge,
+			http.StatusUnprocessableEntity, http.StatusRequestedRangeNotSatisfiable:
+			return true
+		}
+	}
+	return false
 }
 
 // reason is a short label for an error, for metrics.
