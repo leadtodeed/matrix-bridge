@@ -1,0 +1,6 @@
+matrix-bridge
+Copyright 2026 LeadToDeed Ltd
+
+This product is licensed under the Apache License, Version 2.0 (LICENSE).
+It is built on mautrix-go (https://github.com/mautrix/go), licensed under the
+Mozilla Public License 2.0.

@@ -1,0 +1,14 @@
+<!--
+SPDX-FileCopyrightText: 2026 LeadToDeed Ltd
+
+SPDX-License-Identifier: Apache-2.0
+-->
+
+# Changelog
+
+All notable changes to this project are written down here. Versions follow
+[Semantic Versioning](https://semver.org); each release's notes carry its image digest.
+
+## Unreleased
+
+- Imported from the l2d-bridge proof of concept and relicensed under Apache-2.0.

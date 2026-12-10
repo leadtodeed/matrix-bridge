@@ -1,0 +1,52 @@
+# SPDX-FileCopyrightText: 2026 LeadToDeed Ltd
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The inbox's apps API, and the identity service its app sessions come from.
+messages_url: https://messages.example.com
+identity_url: https://id.example.com
+# The native (PKCE) client id the session was signed in with (tools/l2d-signin.py).
+client_id: ""
+
+# Or a tenant JWT instead of an app session: with a secret, each login signs
+# HS256 tokens (aud below, sub = its username) and needs no refresh token.
+jwt:
+  secret: ""
+  audience: acme.example.com
+  ttl: 1h
+user_agent: l2d-matrix-bridge/0.1
+
+# The tenant and the number (its session id in the inbox) whose conversations are bridged.
+tenant: acme
+number_id: wa-s1
+
+# Only these conversations (thread ids), plus any 1:1 chat with one of
+# test_numbers, plus any chat started from Matrix.
+allowed_threads: []
+test_numbers: []
+
+# Messages copied into a room when it is created.
+backfill_limit: 50
+
+# Matrix users with their own app session (tools/l2d-signin.py gets the first
+# refresh token; the bridge keeps the rotated ones in its database).
+logins:
+  - mxid: "@alice:example.com"
+    username: alice
+    email: alice@example.com
+    refresh_token: ""
+
+# Matrix users invited into every room, writing through the relay login.
+invite_users: []
+
+# Inbox usernames posted as one of our Matrix users (no session of their own).
+puppets: []
+#  - mxid: "@bob:example.com"
+#    username: bob@example.com
+
+# Names for the number's other senders, by inbox username.
+sender_names: {}
+#  autoreply: Auto-reply
+
+# The name of the space of bridged rooms; empty keeps bridgev2's.
+space_name: ""

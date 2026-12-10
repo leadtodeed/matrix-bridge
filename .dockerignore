@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 LeadToDeed Ltd
+#
+# SPDX-License-Identifier: Apache-2.0
+
+dist/
+tools/
+*.md

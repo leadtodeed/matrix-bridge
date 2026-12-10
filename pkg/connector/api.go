@@ -1,0 +1,351 @@
+// SPDX-FileCopyrightText: 2026 LeadToDeed Ltd
+//
+// SPDX-License-Identifier: Apache-2.0
+
+package connector
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"sync"
+	"time"
+)
+
+// The shapes of l2d/messages' apps API (api_json.go there), as far as the
+// bridge reads them.
+
+type Thread struct {
+	ID          int64   `json:"id"`
+	NumberID    string  `json:"number_id"`
+	ChatID      string  `json:"chat_id"`
+	IsGroup     bool    `json:"is_group"`
+	Title       string  `json:"title"`
+	ContactName string  `json:"contact_name"`
+	WAName      string  `json:"wa_name"`
+	Phone       string  `json:"phone"`
+	LeftAt      *string `json:"left_at"`
+}
+
+type Roster struct {
+	ThreadID     int64         `json:"thread_id"`
+	Participants []Participant `json:"participants"`
+}
+
+type Participant struct {
+	WID         string `json:"wid"`
+	Phone       string `json:"phone"`
+	Title       string `json:"title"`
+	Name        string `json:"name"`
+	ContactName string `json:"contact_name"`
+	IsAdmin     bool   `json:"is_admin"`
+}
+
+type Author struct {
+	WID  string `json:"wid"`
+	Name string `json:"name"`
+}
+
+type SentBy struct {
+	Username string `json:"username"`
+	Name     string `json:"name"`
+}
+
+type Reacted struct {
+	Reactor string `json:"reactor"`
+	Emoji   string `json:"emoji"`
+	FromMe  bool   `json:"from_me"`
+	SentBy  string `json:"sent_by"`
+	Name    string `json:"name"`
+	Ts      int64  `json:"ts"`
+}
+
+type Reply struct {
+	To      string `json:"to"`
+	Excerpt string `json:"excerpt"`
+	Who     string `json:"who"`
+}
+
+type Media struct {
+	Mimetype string `json:"mimetype"`
+	Filename string `json:"filename"`
+}
+
+type Deleted struct {
+	At int64 `json:"at"`
+}
+
+type Edited struct {
+	At int64 `json:"at"`
+}
+
+type Message struct {
+	NumberID  string    `json:"number_id"`
+	ID        string    `json:"id"`
+	ThreadID  int64     `json:"thread_id"`
+	LocalID   string    `json:"local_id"`
+	Sort      string    `json:"sort"`
+	Ts        int64     `json:"ts"`
+	Kind      string    `json:"kind"`
+	FromMe    bool      `json:"from_me"`
+	Text      string    `json:"text"`
+	Author    *Author   `json:"author"`
+	SentBy    *SentBy   `json:"sent_by"`
+	Signed    string    `json:"signed"`
+	State     string    `json:"state"`
+	Reply     *Reply    `json:"reply"`
+	Media     *Media    `json:"media"`
+	Notice    string    `json:"notice"`
+	Reactions []Reacted `json:"reactions"`
+	Edited    *Edited   `json:"edited"`
+	Deleted   *Deleted  `json:"deleted"`
+}
+
+type Change struct {
+	Seq      int64           `json:"seq"`
+	Kind     string          `json:"kind"`
+	Op       string          `json:"op"`
+	Data     json.RawMessage `json:"data"`
+	Key      json.RawMessage `json:"key"`
+	ThreadID *int64          `json:"thread_id"`
+}
+
+type syncResponse struct {
+	Cursor  string   `json:"cursor"`
+	Changes []Change `json:"changes"`
+	More    bool     `json:"more"`
+}
+
+// ErrResync is the feed's 410: the cursor cannot be read on from.
+var ErrResync = errors.New("resync")
+
+type apiError struct {
+	Status int
+	Body   string
+}
+
+func (e *apiError) Error() string { return fmt.Sprintf("HTTP %d: %s", e.Status, e.Body) }
+
+// Session is one LeadToDeed app session: a short access token and the
+// refresh token that replaces itself on every use. save is called with each
+// rotated refresh token so a restart does not hold a dead one.
+type Session struct {
+	cfg  *Config
+	http *http.Client
+
+	// With cfg.JWT.Secret the session signs tenant tokens for this person
+	// instead of refreshing an app session.
+	username string
+	email    string
+
+	mu            sync.Mutex
+	refreshToken  string
+	accessToken   string
+	accessExpires time.Time
+	save          func(ctx context.Context, refreshToken string) error
+}
+
+func (s *Session) do(ctx context.Context, method, base, path string, body any, auth bool) (*http.Response, error) {
+	var rd io.Reader
+	if body != nil {
+		buf, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		rd = bytes.NewReader(buf)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, base+path, rd)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", s.cfg.UserAgent)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if auth {
+		tok, err := s.access(ctx)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	return s.http.Do(req)
+}
+
+func decode(resp *http.Response, into any) error {
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusGone {
+		return ErrResync
+	}
+	if resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return &apiError{Status: resp.StatusCode, Body: string(b)}
+	}
+	if into == nil || resp.StatusCode == http.StatusNoContent {
+		return nil
+	}
+	return json.NewDecoder(resp.Body).Decode(into)
+}
+
+func (s *Session) access(ctx context.Context) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.accessToken != "" && time.Until(s.accessExpires) > 30*time.Second {
+		return s.accessToken, nil
+	}
+	if s.cfg.JWT.Secret != "" {
+		ttl := s.cfg.JWT.TTL
+		if ttl <= 0 {
+			ttl = time.Hour
+		}
+		s.accessToken, s.accessExpires = signTenantJWT(s.cfg.JWT.Secret, s.cfg.JWT.Audience, s.username, s.email, ttl), time.Now().Add(ttl)
+		return s.accessToken, nil
+	}
+	resp, err := s.do(ctx, http.MethodPost, s.cfg.IdentityURL, "/v1/native/token", map[string]any{
+		"grant_type":    "refresh_token",
+		"client_id":     s.cfg.ClientID,
+		"refresh_token": s.refreshToken,
+		"device": map[string]string{
+			"id": "matrix-bridge", "label": "Matrix bridge", "os": "Linux", "app_version": "0.1.0",
+		},
+	}, false)
+	if err != nil {
+		return "", fmt.Errorf("refresh: %w", err)
+	}
+	var out struct {
+		AccessToken  string `json:"access_token"`
+		ExpiresIn    int    `json:"expires_in"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	if err = decode(resp, &out); err != nil {
+		return "", fmt.Errorf("refresh: %w", err)
+	}
+	s.accessToken, s.accessExpires = out.AccessToken, time.Now().Add(time.Duration(out.ExpiresIn)*time.Second)
+	if out.RefreshToken != "" && out.RefreshToken != s.refreshToken {
+		s.refreshToken = out.RefreshToken
+		if s.save != nil {
+			if err = s.save(ctx, out.RefreshToken); err != nil {
+				return "", fmt.Errorf("saving the rotated refresh token: %w", err)
+			}
+		}
+	}
+	return s.accessToken, nil
+}
+
+func (s *Session) api(ctx context.Context, method, path string, body, into any) error {
+	resp, err := s.do(ctx, method, s.cfg.MessagesURL, "/api/v1/tenants/"+url.PathEscape(s.cfg.Tenant)+path, body, true)
+	if err != nil {
+		return err
+	}
+	return decode(resp, into)
+}
+
+func (s *Session) Me(ctx context.Context) (map[string]any, error) {
+	resp, err := s.do(ctx, http.MethodGet, s.cfg.MessagesURL, "/api/v1/me", nil, true)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]any
+	return out, decode(resp, &out)
+}
+
+// Cursor is a fresh place in the feed: the first page of the snapshot
+// carries it, and the rest of the snapshot is not needed.
+func (s *Session) Cursor(ctx context.Context) (string, error) {
+	var out struct {
+		Cursor string `json:"cursor"`
+	}
+	return out.Cursor, s.api(ctx, http.MethodGet, "/sync", nil, &out)
+}
+
+func (s *Session) Changes(ctx context.Context, cursor string, wait int) (*syncResponse, error) {
+	var out syncResponse
+	q := url.Values{"cursor": {cursor}, "wait": {strconv.Itoa(wait)}}
+	return &out, s.api(ctx, http.MethodGet, "/sync?"+q.Encode(), nil, &out)
+}
+
+func (s *Session) Thread(ctx context.Context, id int64) (*Thread, *Roster, error) {
+	var out struct {
+		Thread *Thread `json:"thread"`
+		Roster *Roster `json:"roster"`
+	}
+	err := s.api(ctx, http.MethodGet, fmt.Sprintf("/threads/%d", id), nil, &out)
+	return out.Thread, out.Roster, err
+}
+
+// Messages is a page of a conversation, oldest first: the newest when
+// before is empty, else the ones before that sort.
+func (s *Session) Messages(ctx context.Context, threadID int64, before string, limit int) ([]*Message, bool, error) {
+	q := url.Values{"limit": {strconv.Itoa(limit)}}
+	if before != "" {
+		q.Set("before", before)
+	}
+	var out struct {
+		Messages []*Message `json:"messages"`
+		HasOlder bool       `json:"has_older"`
+	}
+	err := s.api(ctx, http.MethodGet, fmt.Sprintf("/threads/%d/messages?%s", threadID, q.Encode()), nil, &out)
+	return out.Messages, out.HasOlder, err
+}
+
+func (s *Session) Send(ctx context.Context, threadID int64, localID, text, replyTo string) (*Message, error) {
+	body := map[string]any{"local_id": localID, "text": text}
+	if replyTo != "" {
+		body["reply_to"] = replyTo
+	}
+	var out struct {
+		Message *Message `json:"message"`
+	}
+	return out.Message, s.api(ctx, http.MethodPost, fmt.Sprintf("/threads/%d/messages", threadID), body, &out)
+}
+
+func (s *Session) Edit(ctx context.Context, threadID int64, msgID, text string) error {
+	return s.api(ctx, http.MethodPatch, fmt.Sprintf("/threads/%d/messages/%s", threadID, url.PathEscape(msgID)),
+		map[string]string{"text": text}, nil)
+}
+
+func (s *Session) Delete(ctx context.Context, threadID int64, msgID string) error {
+	return s.api(ctx, http.MethodDelete, fmt.Sprintf("/threads/%d/messages/%s", threadID, url.PathEscape(msgID)),
+		map[string]string{"for": "everyone"}, nil)
+}
+
+func (s *Session) React(ctx context.Context, threadID int64, msgID, emoji string) error {
+	return s.api(ctx, http.MethodPut, fmt.Sprintf("/threads/%d/messages/%s/reaction", threadID, url.PathEscape(msgID)),
+		map[string]string{"emoji": emoji}, nil)
+}
+
+func (s *Session) Read(ctx context.Context, threadID int64) error {
+	return s.api(ctx, http.MethodPost, fmt.Sprintf("/threads/%d/read", threadID), map[string]any{}, nil)
+}
+
+// Search is the box over the inbox list: the conversations whose name or
+// number matches (digits match anywhere in a number), on one number.
+func (s *Session) Search(ctx context.Context, q, numberID string) ([]int64, error) {
+	var out struct {
+		Chats []int64 `json:"chats"`
+	}
+	v := url.Values{"q": {q}, "number_id": {numberID}}
+	return out.Chats, s.api(ctx, http.MethodGet, "/search?"+v.Encode(), nil, &out)
+}
+
+// StartChat opens a conversation with somebody by sending its first
+// message: there is no empty conversation in l2d/messages.
+func (s *Session) StartChat(ctx context.Context, numberID, phone, localID, text string) (*Thread, *Message, error) {
+	var out struct {
+		Thread  *Thread  `json:"thread"`
+		Message *Message `json:"message"`
+	}
+	err := s.api(ctx, http.MethodPost, "/chats", map[string]any{
+		"local_id": localID, "number_id": numberID, "phone": phone, "text": text,
+	}, &out)
+	if err == nil && out.Thread == nil {
+		err = fmt.Errorf("the new chat came back without its conversation")
+	}
+	return out.Thread, out.Message, err
+}
