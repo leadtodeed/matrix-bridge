@@ -12,3 +12,6 @@ All notable changes to this project are written down here. Versions follow
 ## Unreleased
 
 - Imported from the l2d-bridge proof of concept and relicensed under Apache-2.0.
+- Own entry point instead of mautrix-go's mxmain, which linked a GPL-3.0 library: the binary
+  is permissively licensed, needs no cgo, and images build for amd64 and arm64. Postgres is the
+  only database. mxmain's flags still work (`-c/--config`, `-r`, `-g`, `-e`, `-n/--no-update`, `-v`).

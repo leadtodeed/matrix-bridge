@@ -91,7 +91,7 @@ username under `puppets` also posts what they wrote in the inbox as their Matrix
 ## Building and deploying
 
 ```sh
-./build.sh ubuntu@matrix.example.com ~/.ssh/id_ed25519   # arm64 image, `docker load`ed on the host
+ARCH=arm64 ./build.sh ubuntu@matrix.example.com ~/.ssh/id_ed25519   # one platform, `docker load`ed on the host
 just run-tags setup-l2d-bridge,start
 ```
 
