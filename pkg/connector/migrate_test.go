@@ -22,6 +22,9 @@ import (
 func TestNumberMessageIDs(t *testing.T) {
 	uri := os.Getenv("MATRIX_BRIDGE_TEST_DATABASE_URL")
 	if uri == "" {
+		if os.Getenv("CI") != "" {
+			t.Fatal("CI gives this test a database; MATRIX_BRIDGE_TEST_DATABASE_URL is not set")
+		}
 		t.Skip("MATRIX_BRIDGE_TEST_DATABASE_URL is not set")
 	}
 	ctx := context.Background()
