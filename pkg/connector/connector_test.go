@@ -29,7 +29,7 @@ import (
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
-	"github.com/lead2deed/matrix-bridge/internal/fakel2d"
+	"github.com/leadtodeed/matrix-bridge/internal/fakel2d"
 )
 
 const (

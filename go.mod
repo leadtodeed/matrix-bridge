@@ -1,4 +1,4 @@
-module github.com/lead2deed/matrix-bridge
+module github.com/leadtodeed/matrix-bridge
 
 go 1.26.0
 

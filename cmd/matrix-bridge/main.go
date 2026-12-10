@@ -32,7 +32,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/commands"
 	"maunium.net/go/mautrix/bridgev2/matrix"
 
-	"github.com/lead2deed/matrix-bridge/pkg/connector"
+	"github.com/leadtodeed/matrix-bridge/pkg/connector"
 )
 
 // Filled at build time with -ldflags "-X main.Tag=… -X main.Commit=… -X main.BuildTime=…".
@@ -45,7 +45,7 @@ var (
 const (
 	name        = "matrix-bridge"
 	baseVersion = "1.0.0-rc.1"
-	url         = "https://github.com/lead2deed/matrix-bridge"
+	url         = "https://github.com/leadtodeed/matrix-bridge"
 	// The proof of concept's databases belong to this owner; keep it.
 	dbOwner = "megabridge/l2d-bridge"
 )

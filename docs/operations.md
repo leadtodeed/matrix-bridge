@@ -8,24 +8,24 @@ SPDX-License-Identifier: Apache-2.0
 
 ## Running it
 
-Images are published for `linux/amd64` and `linux/arm64` as `ghcr.io/lead2deed/matrix-bridge:<version>`
+Images are published for `linux/amd64` and `linux/arm64` as `ghcr.io/leadtodeed/matrix-bridge:<version>`
 and signed keyless with [cosign](https://docs.sigstore.dev/) by the release workflow. Each
 release's notes carry the image digest; pin that, and verify it:
 
 ```sh
-cosign verify ghcr.io/lead2deed/matrix-bridge@sha256:<digest> \
-  --certificate-identity "https://github.com/lead2deed/matrix-bridge/.github/workflows/release.yml@refs/tags/v<version>" \
+cosign verify ghcr.io/leadtodeed/matrix-bridge@sha256:<digest> \
+  --certificate-identity "https://github.com/leadtodeed/matrix-bridge/.github/workflows/release.yml@refs/tags/v<version>" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
 The image runs as `65534:65534` with its working directory `/data`:
 
 ```sh
-docker run --rm -v /srv/matrix-bridge:/data ghcr.io/lead2deed/matrix-bridge:<version> -e -c /data/config.yaml  # example config
+docker run --rm -v /srv/matrix-bridge:/data ghcr.io/leadtodeed/matrix-bridge:<version> -e -c /data/config.yaml  # example config
 # edit /data/config.yaml: homeserver, appservice, database, network
-docker run --rm -v /srv/matrix-bridge:/data ghcr.io/lead2deed/matrix-bridge:<version> -g -c /data/config.yaml -r /data/registration.yaml
+docker run --rm -v /srv/matrix-bridge:/data ghcr.io/leadtodeed/matrix-bridge:<version> -g -c /data/config.yaml -r /data/registration.yaml
 # give registration.yaml to the homeserver (Synapse: app_service_config_files), then:
-docker run -d --name matrix-bridge -v /srv/matrix-bridge:/data ghcr.io/lead2deed/matrix-bridge:<version> -c /data/config.yaml
+docker run -d --name matrix-bridge -v /srv/matrix-bridge:/data ghcr.io/leadtodeed/matrix-bridge:<version> -c /data/config.yaml
 ```
 
 To build one yourself: `./build.sh` (the host's platform, loaded into the local Docker), or

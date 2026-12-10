@@ -45,5 +45,5 @@ All notable changes to this project are written down here. Versions follow
   each resync; the relay from `default_relays` is set on every room, so invite_users can write.
 - Documentation: [configuration](docs/configuration.md) and [operations](docs/operations.md)
   (running it, signing in, secrets and their rotation, metrics and alerts, upgrading, limitations).
-- Releases: images for amd64 and arm64 on `ghcr.io/lead2deed/matrix-bridge`, signed keyless with
+- Releases: images for amd64 and arm64 on `ghcr.io/leadtodeed/matrix-bridge`, signed keyless with
   cosign; each release's notes carry the image digest.
