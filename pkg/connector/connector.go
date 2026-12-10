@@ -169,6 +169,12 @@ func (c *Connector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin
 		names:    map[networkid.UserID]string{},
 		widPhone: map[string]string{},
 	}
+	cl.emit = func(evt bridgev2.RemoteEvent) { c.br.QueueRemoteEvent(login, evt) }
+	cl.hasRoom = func(ctx context.Context, key networkid.PortalKey) bool {
+		p, err := c.br.GetExistingPortalByKey(ctx, key)
+		return err == nil && p != nil && p.MXID != ""
+	}
+	cl.saveLogin = login.Save
 	if meta.Puppet {
 		login.Client = cl
 		return nil

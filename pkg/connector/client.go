@@ -42,8 +42,13 @@ type Client struct {
 	names    map[networkid.UserID]string
 	widPhone map[string]string
 
-	stop     context.CancelFunc
-	loggedIn bool
+	stop context.CancelFunc
+
+	// Seams to the bridge, which LoadUserLogin wires up and tests replace.
+	emit      func(bridgev2.RemoteEvent)
+	hasRoom   func(context.Context, networkid.PortalKey) bool
+	saveLogin func(context.Context) error
+	loggedIn  bool
 	// A puppet has no session: it only lets its user be posted as.
 	puppet bool
 }
@@ -250,7 +255,7 @@ func (c *Client) resyncAllowed(ctx context.Context) {
 			c.log().Warn().Err(err).Int64("thread_id", tid).Msg("Allowed thread is not readable or not on the number")
 			continue
 		}
-		c.conn.br.QueueRemoteEvent(c.login, &simplevent.ChatResync{
+		c.emit(&simplevent.ChatResync{
 			EventMeta: simplevent.EventMeta{
 				Type:         bridgev2.RemoteEventChatResync,
 				PortalKey:    c.portalKey(tid),
@@ -325,7 +330,7 @@ func (c *Client) follow(ctx context.Context) {
 		if res.Cursor != "" && res.Cursor != cursor {
 			cursor = res.Cursor
 			meta.Cursor = cursor
-			if err := c.login.Save(ctx); err != nil {
+			if err := c.saveLogin(ctx); err != nil {
 				c.log().Err(err).Msg("Could not save the feed cursor")
 			}
 		}
@@ -434,7 +439,7 @@ func (c *Client) handleDelete(ctx context.Context, ch *Change) {
 	if err != nil || !c.allowed(ctx, t) {
 		return
 	}
-	c.conn.br.QueueRemoteEvent(c.login, &simplevent.MessageRemove{
+	c.emit(&simplevent.MessageRemove{
 		EventMeta:     simplevent.EventMeta{Type: bridgev2.RemoteEventMessageRemove, PortalKey: c.portalKey(t.ID)},
 		TargetMessage: networkid.MessageID(key.ID),
 		OnlyForMe:     true,
@@ -445,7 +450,7 @@ func (c *Client) queueUpsert(t *Thread, m *Message) {
 	if skip(m) {
 		return
 	}
-	c.conn.br.QueueRemoteEvent(c.login, &simplevent.Message[*Message]{
+	c.emit(&simplevent.Message[*Message]{
 		EventMeta: simplevent.EventMeta{
 			Type:         bridgev2.RemoteEventMessageUpsert,
 			PortalKey:    c.portalKey(t.ID),
@@ -462,7 +467,7 @@ func (c *Client) queueUpsert(t *Thread, m *Message) {
 		HandleExistingFunc: c.handleExisting,
 	})
 	if len(m.Reactions) > 0 {
-		c.conn.br.QueueRemoteEvent(c.login, c.reactionSync(t, m, msgID(m)))
+		c.emit(c.reactionSync(t, m, msgID(m)))
 	}
 }
 

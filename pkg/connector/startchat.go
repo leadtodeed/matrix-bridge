@@ -168,6 +168,5 @@ func (c *Client) allowed(ctx context.Context, t *Thread) bool {
 	if t == nil || t.NumberID != c.cfg().NumberID {
 		return false
 	}
-	p, err := c.conn.br.GetExistingPortalByKey(ctx, c.portalKey(t.ID))
-	return err == nil && p != nil && p.MXID != ""
+	return c.hasRoom(ctx, c.portalKey(t.ID))
 }
