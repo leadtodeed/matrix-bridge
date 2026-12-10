@@ -59,8 +59,8 @@ func (f *Fake) validating(next http.Handler) http.Handler {
 		}
 		w.WriteHeader(rec.Code)
 		_, _ = w.Write(rec.Body.Bytes())
-		if rec.Code == http.StatusNotImplemented {
-			return
+		if rec.Code == http.StatusNotImplemented || r.Context().Err() != nil {
+			return // nothing of ours to check, or nobody left to answer
 		}
 		out := &openapi3filter.ResponseValidationInput{RequestValidationInput: in, Status: rec.Code,
 			Header: rec.Header(), Body: io.NopCloser(bytes.NewReader(rec.Body.Bytes())), Options: opts}

@@ -18,3 +18,13 @@ All notable changes to this project are written down here. Versions follow
 - Tests against a fake L2D generated from the inbox's published OpenAPI document; every request
   and response in them is checked against that document. CI runs them on every push.
 - Fixed: starting a chat sends the `name` the inbox's contract requires (the new contact's number).
+- Several numbers per bridge: `numbers`, each with everything (`all: true`) or its allowed
+  threads and test numbers. 0.x's `number_id`, `allowed_threads` and `test_numbers` are turned into
+  a one-entry list on start. A login can name the number it starts chats from.
+- WhatsApp's message ids are kept under their number (`wa-s1/<id>`), as two bridged numbers in one
+  group see the same id. Messages bridged by 0.x are renumbered once, at the first start, as the
+  first number's (`numbers[0]` must be the number 0.x bridged).
+- Retries with backoff, honouring `Retry-After`; sign-in keeps trying while the inbox is away. After
+  a 410 or a failed lookup the rooms are reconciled with the inbox instead of skipping the gap.
+- Prometheus metrics (`metrics.listen`).
+- The config is checked at start (tenant, inbox URL, numbers).

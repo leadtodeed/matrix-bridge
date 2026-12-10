@@ -6,8 +6,11 @@ package connector
 
 import (
 	"context"
+	"net/http"
+	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +19,10 @@ import (
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	up "go.mau.fi/util/configupgrade"
+	"gopkg.in/yaml.v3"
 
 	"github.com/lead2deed/matrix-bridge/internal/fakel2d"
 )
@@ -35,6 +42,14 @@ type harness struct {
 	events chan bridgev2.RemoteEvent
 	direct *fakel2d.Thread // allowed 1:1
 	other  *fakel2d.Thread // not allowed
+
+	mu      sync.Mutex
+	bridged map[networkid.MessageID]bool
+}
+
+func TestMain(m *testing.M) {
+	backoffBase, backoffMax = 10*time.Millisecond, 100*time.Millisecond
+	os.Exit(m.Run())
 }
 
 // newHarness is one login ("alice") of a bridge on a fake L2D, signing in
@@ -56,10 +71,11 @@ func newHarness(t *testing.T, tweak func(*Config)) *harness {
 	h.other = fake.AddThread(fakel2d.Thread{Phone: stranger, ChatId: "447700900999@c.us", ContactName: "Stranger"})
 
 	cfg := Config{
-		MessagesURL: srv.URL, UserAgent: "matrix-bridge-test", Tenant: tenant, NumberID: numberID,
-		JWT:            JWTConfig{Secret: secret, Audience: tenant + ".leadtodeed.ai", TTL: time.Hour},
-		AllowedThreads: []int64{h.direct.Id}, BackfillLimit: 50,
-		Logins: []LoginConfig{{MXID: "@alice:example.com", Username: "alice", Email: "alice@example.com"}},
+		MessagesURL: srv.URL, UserAgent: "matrix-bridge-test", Tenant: tenant,
+		JWT:           JWTConfig{Secret: secret, Audience: tenant + ".leadtodeed.ai", TTL: time.Hour},
+		Numbers:       []NumberConfig{{ID: numberID, AllowedThreads: []int64{h.direct.Id}}},
+		BackfillLimit: 50,
+		Logins:        []LoginConfig{{MXID: "@alice:example.com", Username: "alice", Email: "alice@example.com"}},
 	}
 	if tweak != nil {
 		tweak(&cfg)
@@ -73,10 +89,58 @@ func newHarness(t *testing.T, tweak func(*Config)) *harness {
 		t.Fatal(err)
 	}
 	h.client = login.Client.(*Client)
-	h.client.emit = func(evt bridgev2.RemoteEvent) { h.events <- evt }
+	h.bridged = map[networkid.MessageID]bool{}
+	h.client.emit = func(evt bridgev2.RemoteEvent) {
+		if m, ok := evt.(*simplevent.Message[*Message]); ok {
+			h.mu.Lock()
+			h.bridged[m.ID] = true
+			h.mu.Unlock()
+		}
+		h.events <- evt
+	}
 	h.client.hasRoom = func(context.Context, networkid.PortalKey) bool { return false }
 	h.client.saveLogin = func(context.Context) error { return nil }
+	h.client.roomThreads = func(context.Context) ([]int64, error) { return []int64{h.direct.Id}, nil }
+	h.client.known = func(_ context.Context, id networkid.MessageID) bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.bridged[id]
+	}
 	return h
+}
+
+// collect gathers events until done says it has what it waits for.
+func (h *harness) collect(done func([]bridgev2.RemoteEvent) bool) []bridgev2.RemoteEvent {
+	h.t.Helper()
+	var got []bridgev2.RemoteEvent
+	timeout := time.After(5 * time.Second)
+	for !done(got) {
+		select {
+		case evt := <-h.events:
+			got = append(got, evt)
+		case <-timeout:
+			h.t.Fatalf("waited for events; got %d", len(got))
+		}
+	}
+	return got
+}
+
+func upserted(evts []bridgev2.RemoteEvent, id networkid.MessageID) bool {
+	for _, e := range evts {
+		if m, ok := e.(*simplevent.Message[*Message]); ok && m.Type == bridgev2.RemoteEventMessageUpsert && m.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !cond(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not met in time")
+		}
+	}
 }
 
 // follow runs the feed loop until the test ends.
@@ -183,7 +247,7 @@ func TestFeedBecomesEvents(t *testing.T) {
 
 	in := h.fake.Receive(h.direct.Id, fakel2d.Message{Text: "hi from the contact"})
 	evt := h.next()
-	if evt.ID != networkid.MessageID(in.Id) || evt.Sender.Sender != phoneID(contact) || evt.Sender.IsFromMe {
+	if evt.ID != waID(numberID, in.Id) || evt.Sender.Sender != phoneID(contact) || evt.Sender.IsFromMe {
 		t.Fatalf("contact message: id %s sender %+v", evt.ID, evt.Sender)
 	}
 
@@ -259,7 +323,7 @@ func TestResyncRecovers(t *testing.T) {
 	// carries on, so a message after that still arrives.
 	time.Sleep(200 * time.Millisecond)
 	in := h.fake.Receive(h.direct.Id, fakel2d.Message{Text: "after the resync"})
-	if evt := h.next(); evt.ID != networkid.MessageID(in.Id) {
+	if evt := h.next(); evt.ID != waID(numberID, in.Id) {
 		t.Fatalf("got %s after a resync", evt.ID)
 	}
 }
@@ -268,5 +332,180 @@ func TestLocalIDFor(t *testing.T) {
 	a, b := localIDFor("$abc:example.com"), localIDFor("$abc:example.com")
 	if a != b || !regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`).MatchString(a) {
 		t.Fatalf("local id %q must be stable and valid", a)
+	}
+}
+
+func TestSeveralNumbers(t *testing.T) {
+	h := newHarness(t, func(c *Config) {
+		c.Numbers = append(c.Numbers, NumberConfig{ID: "wa-s2", All: true})
+	})
+	second := h.fake.AddThread(fakel2d.Thread{NumberId: "wa-s2", Phone: stranger, ChatId: "447700900999@c.us"})
+	third := h.fake.AddThread(fakel2d.Thread{NumberId: "wa-s3", Phone: contact, ChatId: "447700900001@c.us"})
+	h.follow()
+	time.Sleep(200 * time.Millisecond)
+
+	h.fake.Receive(third.Id, fakel2d.Message{Text: "a number not bridged"})
+	on1 := h.fake.Receive(h.direct.Id, fakel2d.Message{Text: "on the first number"})
+	if evt := h.next(); evt.ID != waID(numberID, on1.Id) {
+		t.Fatalf("first number: %s", evt.ID)
+	}
+	on2 := h.fake.Receive(second.Id, fakel2d.Message{Text: "from the phone", FromMe: true})
+	evt := h.next()
+	if evt.ID != waID("wa-s2", on2.Id) || evt.Sender.Sender != numberGhost("wa-s2") {
+		t.Fatalf("second number, everything bridged: %s from %s", evt.ID, evt.Sender.Sender)
+	}
+	h.quiet()
+
+	// A chat started from Matrix goes from the login's number, or the one named.
+	res, err := h.client.ResolveIdentifier(context.Background(), "wa-s3:+447700900777", false)
+	if err == nil || res != nil {
+		t.Fatal("a number that is not bridged cannot start chats")
+	}
+	if num, digits, ok := h.client.pendingChat(&bridgev2.Portal{Portal: &database.Portal{PortalKey: networkid.PortalKey{ID: "new:wa-s2:447700900777"}}}); !ok || num != "wa-s2" || digits != "447700900777" {
+		t.Fatalf("pending chat: %s %s %v", num, digits, ok)
+	}
+	if num, _, _ := h.client.pendingChat(&bridgev2.Portal{Portal: &database.Portal{PortalKey: networkid.PortalKey{ID: "new:447700900777"}}}); num != numberID {
+		t.Fatalf("a 0.x pending chat is the first number's, got %s", num)
+	}
+}
+
+func TestReconcileAfterAGap(t *testing.T) {
+	h := newHarness(t, nil)
+	h.follow()
+	time.Sleep(200 * time.Millisecond)
+	seen := h.fake.Receive(h.direct.Id, fakel2d.Message{Text: "seen before the gap"})
+	h.next()
+
+	// The feed goes away: the long poll in flight is answered, the next fail.
+	h.fake.FailNext("/sync", -1, http.StatusServiceUnavailable, "")
+	h.fake.Receive(h.other.Id, fakel2d.Message{Text: "ends the long poll"})
+	waitFor(t, func() bool { return h.fake.Failed() > 0 })
+
+	missed := h.fake.Receive(h.direct.Id, fakel2d.Message{Text: "while the feed was away"})
+	_ = h.fake.Update(h.direct.Id, seen.Id, func(m *fakel2d.Message) {
+		m.Reactions = append(m.Reactions, fakel2d.Reaction{Emoji: "👍", Reactor: "447700900001@c.us", Ts: time.Now().UnixMilli()})
+	})
+	// And it comes back rebuilt: our cursor is answered 410.
+	h.fake.Resync()
+	h.fake.Heal()
+	resyncs := testutil.ToFloat64(metricResyncs.WithLabelValues("alice", "resync"))
+
+	h.collect(func(evts []bridgev2.RemoteEvent) bool {
+		synced := false
+		for _, e := range evts {
+			if rs, ok := e.(*simplevent.ReactionSync); ok && rs.TargetMessage == waID(numberID, seen.Id) {
+				synced = true
+			}
+		}
+		return synced && upserted(evts, waID(numberID, missed.Id))
+	})
+	if got := testutil.ToFloat64(metricResyncs.WithLabelValues("alice", "resync")); got < resyncs {
+		t.Fatalf("resyncs metric went from %v to %v", resyncs, got)
+	}
+	// And the feed goes on from the new cursor.
+	after := h.fake.Receive(h.direct.Id, fakel2d.Message{Text: "after"})
+	h.collect(func(evts []bridgev2.RemoteEvent) bool { return upserted(evts, waID(numberID, after.Id)) })
+}
+
+func TestRetries(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	s := h.client.api()
+
+	// Passing failures are tried again in place.
+	h.fake.FailNext("/threads/", 2, http.StatusServiceUnavailable, "")
+	if _, _, err := s.Thread(ctx, h.direct.Id); err != nil {
+		t.Fatalf("two 503s then an answer: %v", err)
+	}
+	// Retry-After is honoured.
+	before := testutil.ToFloat64(metricRetries.WithLabelValues("429"))
+	h.fake.FailNext("/messages", 1, http.StatusTooManyRequests, "1")
+	start := time.Now()
+	if _, err := s.Send(ctx, h.direct.Id, localIDFor("$retry:example.com"), "hi", ""); err != nil {
+		t.Fatal(err)
+	}
+	if waited := time.Since(start); waited < 900*time.Millisecond {
+		t.Fatalf("Retry-After: 1 was not waited (%s)", waited)
+	}
+	if got := testutil.ToFloat64(metricRetries.WithLabelValues("429")); got != before+1 {
+		t.Fatalf("retries metric: %v -> %v", before, got)
+	}
+	// A wait longer than a request should sit out is the caller's.
+	h.fake.FailNext("/messages", 1, http.StatusServiceUnavailable, "3600")
+	start = time.Now()
+	if _, err := s.Send(ctx, h.direct.Id, localIDFor("$later:example.com"), "hi", ""); err == nil || time.Since(start) > time.Second {
+		t.Fatalf("a long Retry-After is returned at once, got %v after %s", err, time.Since(start))
+	}
+	// A refusal is not retried.
+	failed := h.fake.Failed()
+	h.fake.FailNext("/messages", 1, http.StatusForbidden, "")
+	if _, err := s.Send(ctx, h.direct.Id, localIDFor("$refused:example.com"), "hi", ""); err == nil || !unauthorized(err) {
+		t.Fatalf("403: %v", err)
+	}
+	if h.fake.Failed() != failed+1 {
+		t.Fatal("a 403 was tried again")
+	}
+	// Each send went once, whatever the retries: the inbox dedupes by local_id.
+	sends := map[string]int{}
+	for _, r := range h.fake.Requests() {
+		if r.Method == http.MethodPost {
+			sends[r.Body["local_id"].(string)]++
+		}
+	}
+	if sends[localIDFor("$retry:example.com")] != 1 {
+		t.Fatalf("sends reaching the inbox: %v", sends)
+	}
+}
+
+func TestOneNumberConfigIsUpgraded(t *testing.T) {
+	old := `messages_url: https://messages.example.com
+tenant: acme
+number_id: wa-s2
+allowed_threads: [1, 4081]
+test_numbers: ["+447700900001"]
+`
+	upgrade := func(src string) Config {
+		var base, cfg yaml.Node
+		if err := yaml.Unmarshal([]byte(exampleConfig), &base); err != nil {
+			t.Fatal(err)
+		}
+		if err := yaml.Unmarshal([]byte(src), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		upgradeConfig(up.NewHelper(&base, &cfg))
+		out, err := yaml.Marshal(&base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var c Config
+		if err = yaml.Unmarshal(out, &c); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	c := upgrade(old)
+	if len(c.Numbers) != 1 || c.Numbers[0].ID != "wa-s2" || len(c.Numbers[0].AllowedThreads) != 2 ||
+		c.Numbers[0].AllowedThreads[1] != 4081 || c.Numbers[0].TestNumbers[0] != "+447700900001" || c.Tenant != "acme" {
+		t.Fatalf("upgraded: %+v", c.Numbers)
+	}
+	c = upgrade("tenant: acme\nnumbers:\n  - id: wa-s1\n    all: true\n  - id: wa-s2\n")
+	if len(c.Numbers) != 2 || !c.Numbers[0].All || c.Numbers[1].ID != "wa-s2" {
+		t.Fatalf("numbers kept: %+v", c.Numbers)
+	}
+}
+
+func TestValidateConfig(t *testing.T) {
+	good := Config{Tenant: "acme", MessagesURL: "https://messages.example.com", Numbers: []NumberConfig{{ID: "wa-s1"}}}
+	if err := (&Connector{Cfg: good}).ValidateConfig(); err != nil {
+		t.Fatal(err)
+	}
+	bad := good
+	bad.Numbers = []NumberConfig{{ID: "wa-s1"}, {ID: "wa-s1"}, {ID: "a/b"}}
+	bad.Logins = []LoginConfig{{Username: "alice", Number: "wa-s9"}}
+	err := (&Connector{Cfg: bad}).ValidateConfig()
+	for _, want := range []string{"wa-s1 twice", `"a/b"`, "wa-s9"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("want %q in %v", want, err)
+		}
 	}
 }

@@ -6,10 +6,14 @@ package connector
 
 import (
 	_ "embed"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 
 	up "go.mau.fi/util/configupgrade"
+	"gopkg.in/yaml.v3"
+	"maunium.net/go/mautrix/bridgev2"
 )
 
 //go:embed example-config.yaml
@@ -31,13 +35,11 @@ type Config struct {
 	// refresh token.
 	JWT JWTConfig `yaml:"jwt"`
 
-	Tenant   string `yaml:"tenant"`
-	NumberID string `yaml:"number_id"`
+	Tenant string `yaml:"tenant"`
 
-	// Only these conversations are bridged, plus any 1:1 chat with one of
-	// TestNumbers. Everything else on the number never reaches Matrix.
-	AllowedThreads []int64  `yaml:"allowed_threads"`
-	TestNumbers    []string `yaml:"test_numbers"`
+	// The tenant's numbers whose conversations are bridged, each with what
+	// of it is. The first is the default for chats started from Matrix.
+	Numbers []NumberConfig `yaml:"numbers"`
 
 	BackfillLimit int `yaml:"backfill_limit"`
 
@@ -59,6 +61,95 @@ type Config struct {
 
 	// The name of each login's space of bridged rooms.
 	SpaceName string `yaml:"space_name"`
+
+	Metrics MetricsConfig `yaml:"metrics"`
+}
+
+// NumberConfig is one WhatsApp number of the tenant (its session id in the
+// inbox, like wa-s1) and which of its conversations reach Matrix: all of
+// them, or only the listed threads, 1:1 chats with the test numbers, and
+// chats started from Matrix.
+type NumberConfig struct {
+	ID             string   `yaml:"id"`
+	All            bool     `yaml:"all"`
+	AllowedThreads []int64  `yaml:"allowed_threads"`
+	TestNumbers    []string `yaml:"test_numbers"`
+}
+
+type MetricsConfig struct {
+	// Where to serve Prometheus metrics (/metrics), like 127.0.0.1:8001.
+	// Empty serves none.
+	Listen string `yaml:"listen"`
+}
+
+// ValidateConfig refuses a config the bridge cannot run on, before it
+// touches Matrix or the inbox.
+func (c *Connector) ValidateConfig() error {
+	cfg := &c.Cfg
+	var problems []string
+	if cfg.Tenant == "" {
+		problems = append(problems, "network.tenant is empty")
+	}
+	if cfg.MessagesURL == "" {
+		problems = append(problems, "network.messages_url is empty")
+	}
+	if len(cfg.Numbers) == 0 {
+		problems = append(problems, "network.numbers names no number")
+	}
+	seen := map[string]bool{}
+	for i, n := range cfg.Numbers {
+		switch {
+		case n.ID == "":
+			problems = append(problems, fmt.Sprintf("network.numbers[%d] has no id", i))
+		case seen[n.ID]:
+			problems = append(problems, fmt.Sprintf("network.numbers names %s twice", n.ID))
+		case strings.ContainsAny(n.ID, "/:"):
+			problems = append(problems, fmt.Sprintf("network.numbers: %q is not a number's session id", n.ID))
+		}
+		seen[n.ID] = true
+	}
+	for _, lc := range cfg.Logins {
+		if lc.Number != "" && !seen[lc.Number] {
+			problems = append(problems, fmt.Sprintf("network.logins: %s starts chats from %s, which network.numbers does not name", lc.Username, lc.Number))
+		}
+	}
+	if len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+var _ bridgev2.ConfigValidatingNetwork = (*Connector)(nil)
+
+func (c *Config) number(id string) *NumberConfig {
+	for i := range c.Numbers {
+		if c.Numbers[i].ID == id {
+			return &c.Numbers[i]
+		}
+	}
+	return nil
+}
+
+// defaultNumber is the number a login starts chats from: its own, or the
+// first one.
+func (c *Config) defaultNumber(username string) string {
+	for _, lc := range c.Logins {
+		if lc.Username == username && lc.Number != "" {
+			return lc.Number
+		}
+	}
+	if len(c.Numbers) == 0 {
+		return ""
+	}
+	return c.Numbers[0].ID
+}
+
+func (c *Config) numberIDs() []string {
+	out := make([]string, 0, len(c.Numbers))
+	for _, n := range c.Numbers {
+		out = append(out, n.ID)
+	}
+	return out
 }
 
 type JWTConfig struct {
@@ -89,13 +180,22 @@ type LoginConfig struct {
 	Username     string `yaml:"username"`
 	Email        string `yaml:"email"`
 	RefreshToken string `yaml:"refresh_token"`
+	// The number this person starts chats from; empty is the first one.
+	Number string `yaml:"number"`
 }
 
 func (c *Config) allowed(t *Thread) bool {
-	if t == nil || t.NumberID != c.NumberID {
+	if t == nil {
 		return false
 	}
-	for _, id := range c.AllowedThreads {
+	n := c.number(t.NumberID)
+	if n == nil {
+		return false
+	}
+	if n.All {
+		return true
+	}
+	for _, id := range n.AllowedThreads {
 		if id == t.ID {
 			return true
 		}
@@ -103,8 +203,8 @@ func (c *Config) allowed(t *Thread) bool {
 	if t.IsGroup || t.Phone == "" {
 		return false
 	}
-	for _, n := range c.TestNumbers {
-		if strings.TrimPrefix(n, "+") == strings.TrimPrefix(t.Phone, "+") {
+	for _, tn := range n.TestNumbers {
+		if strings.TrimPrefix(tn, "+") == strings.TrimPrefix(t.Phone, "+") {
 			return true
 		}
 	}
@@ -120,13 +220,35 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Str|up.Null, "jwt", "ttl")
 	helper.Copy(up.Str, "user_agent")
 	helper.Copy(up.Str, "tenant")
-	helper.Copy(up.Str, "number_id")
-	helper.Copy(up.List, "allowed_threads")
-	helper.Copy(up.List, "test_numbers")
+	helper.Copy(up.List, "numbers")
+	upgradeOneNumber(helper)
 	helper.Copy(up.Int, "backfill_limit")
 	helper.Copy(up.List, "logins")
 	helper.Copy(up.List, "invite_users")
 	helper.Copy(up.List, "puppets")
 	helper.Copy(up.Map, "sender_names")
 	helper.Copy(up.Str, "space_name")
+	helper.Copy(up.Str|up.Null, "metrics", "listen")
+}
+
+// upgradeOneNumber turns 0.x's one number (number_id, allowed_threads,
+// test_numbers) into the numbers list.
+func upgradeOneNumber(helper up.Helper) {
+	id, ok := helper.Get(up.Str, "number_id")
+	if !ok || id == "" || helper.GetNode("numbers") != nil {
+		return
+	}
+	one := NumberConfig{ID: id, AllowedThreads: []int64{}, TestNumbers: []string{}}
+	if node := helper.GetNode("allowed_threads"); node != nil && node.Node != nil {
+		_ = node.Node.Decode(&one.AllowedThreads)
+	}
+	if node := helper.GetNode("test_numbers"); node != nil && node.Node != nil {
+		_ = node.Node.Decode(&one.TestNumbers)
+	}
+	var list yaml.Node
+	if err := list.Encode([]NumberConfig{one}); err != nil {
+		return
+	}
+	base := helper.GetBaseNode("numbers")
+	base.Kind, base.Tag, base.Style, base.Content = list.Kind, list.Tag, list.Style, list.Content
 }

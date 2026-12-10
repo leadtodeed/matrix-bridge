@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -43,12 +44,19 @@ type Client struct {
 	widPhone map[string]string
 
 	stop context.CancelFunc
+	// Set when a change could not be looked up: the rooms are reconciled
+	// with the inbox from then on, once it answers again.
+	reconcileFrom time.Time
 
 	// Seams to the bridge, which LoadUserLogin wires up and tests replace.
 	emit      func(bridgev2.RemoteEvent)
 	hasRoom   func(context.Context, networkid.PortalKey) bool
 	saveLogin func(context.Context) error
-	loggedIn  bool
+	// The conversations with a room, and whether a message was bridged.
+	roomThreads func(context.Context) ([]int64, error)
+	known       func(context.Context, networkid.MessageID) bool
+
+	loggedIn atomic.Bool
 	// A puppet has no session: it only lets its user be posted as.
 	puppet bool
 }
@@ -108,12 +116,18 @@ func threadOf(portal *bridgev2.Portal) (int64, error) {
 
 // A message is known by the id its sender gave it when it has one: a send
 // from Matrix, or from the apps, is a placeholder first and WhatsApp's id
-// after, but its local_id stays.
+// after, but its local_id stays. Otherwise by WhatsApp's id under its
+// number: two bridged numbers in one group see the same id for a third
+// person's message, in two rooms.
 func msgID(m *Message) networkid.MessageID {
 	if m.LocalID != "" {
 		return networkid.MessageID("l:" + m.LocalID)
 	}
-	return networkid.MessageID(m.ID)
+	return waID(m.NumberID, m.ID)
+}
+
+func waID(number, id string) networkid.MessageID {
+	return networkid.MessageID(number + "/" + id)
 }
 
 func phoneID(phone string) networkid.UserID {
@@ -124,9 +138,9 @@ func teamID(username string) networkid.UserID { return networkid.UserID("t:" + u
 
 func (c *Client) myID() networkid.UserID { return teamID(c.username) }
 
-// The number's own phone: what WhatsApp says the number sent with nobody of
+// A number's own phone: what WhatsApp says the number sent with nobody of
 // the team behind it.
-func (c *Client) numberID() networkid.UserID { return networkid.UserID("n:" + c.cfg().NumberID) }
+func numberGhost(number string) networkid.UserID { return networkid.UserID("n:" + number) }
 
 func (c *Client) widID(wid string) networkid.UserID {
 	if p, ok := strings.CutSuffix(wid, "@c.us"); ok {
@@ -155,7 +169,7 @@ func (c *Client) senderOf(t *Thread, m *Message) bridgev2.EventSender {
 		if m.SentBy != nil && m.SentBy.Username != "" {
 			return c.teamSender(m.SentBy.Username, m.SentBy.Name)
 		}
-		return bridgev2.EventSender{Sender: c.numberID()}
+		return bridgev2.EventSender{Sender: numberGhost(m.NumberID)}
 	}
 	if !t.IsGroup {
 		return bridgev2.EventSender{Sender: phoneID(t.Phone)}
@@ -172,28 +186,51 @@ func (c *Client) senderOf(t *Thread, m *Message) bridgev2.EventSender {
 
 func (c *Client) Connect(ctx context.Context) {
 	if c.puppet {
-		c.loggedIn = true
+		c.loggedIn.Store(true)
 		c.login.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
 		return
 	}
-	me, err := c.api().Me(ctx)
-	if err != nil {
-		c.log().Err(err).Msg("LeadToDeed session does not work")
-		c.login.BridgeState.Send(status.BridgeState{StateEvent: status.StateBadCredentials,
-			Error: "l2d-session", Message: err.Error()})
-		return
-	}
-	c.loggedIn = true
-	c.log().Info().Any("email", me["email"]).Msg("Signed in to LeadToDeed")
-	c.login.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
-
 	loopCtx, cancel := context.WithCancel(context.Background())
 	loopCtx = c.log().WithContext(loopCtx)
 	c.stop = cancel
-	c.applyNames(loopCtx)
-	go c.resyncAllowed(loopCtx)
-	go c.follow(loopCtx)
-	go c.keepInvited(loopCtx)
+	go c.run(loopCtx)
+}
+
+// run signs in, trying until the inbox answers: a refusal stops it (the
+// session needs an administrator), anything else is waited out.
+func (c *Client) run(ctx context.Context) {
+	var b backoff
+	for {
+		me, err := c.api().Me(ctx)
+		if err == nil {
+			c.log().Info().Any("email", me["email"]).Msg("Signed in to LeadToDeed")
+			break
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		sessionUp(c.username, false)
+		if unauthorized(err) {
+			c.log().Err(err).Msg("LeadToDeed refused the session; it needs a new one")
+			c.login.BridgeState.Send(status.BridgeState{StateEvent: status.StateBadCredentials,
+				Error: "l2d-session", Message: err.Error()})
+			return
+		}
+		wait := b.next(err)
+		c.log().Warn().Err(err).Dur("retry_in", wait).Msg("LeadToDeed is not answering")
+		c.login.BridgeState.Send(status.BridgeState{StateEvent: status.StateTransientDisconnect,
+			Error: "l2d-unreachable", Message: err.Error()})
+		if !sleep(ctx, wait) {
+			return
+		}
+	}
+	c.loggedIn.Store(true)
+	sessionUp(c.username, true)
+	c.login.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
+	c.applyNames(ctx)
+	go c.resyncAllowed(ctx)
+	go c.follow(ctx)
+	go c.keepInvited(ctx)
 }
 
 func (c *Client) Disconnect() {
@@ -202,7 +239,7 @@ func (c *Client) Disconnect() {
 	}
 }
 
-func (c *Client) IsLoggedIn() bool { return c.loggedIn }
+func (c *Client) IsLoggedIn() bool { return c.loggedIn.Load() }
 
 func (c *Client) LogoutRemote(ctx context.Context) {}
 
@@ -249,7 +286,11 @@ func (c *Client) applyNames(ctx context.Context) {
 // resyncAllowed makes a room for every allowed conversation at start, each
 // with its newest messages (backfill).
 func (c *Client) resyncAllowed(ctx context.Context) {
-	for _, tid := range c.cfg().AllowedThreads {
+	var tids []int64
+	for _, n := range c.cfg().Numbers {
+		tids = append(tids, n.AllowedThreads...)
+	}
+	for _, tid := range tids {
 		t, _, err := c.thread(ctx, tid)
 		if err != nil || !c.cfg().allowed(t) {
 			c.log().Warn().Err(err).Int64("thread_id", tid).Msg("Allowed thread is not readable or not on the number")
@@ -299,49 +340,153 @@ func (c *Client) keepInvited(ctx context.Context) {
 
 // --- the feed ----------------------------------------------------------------
 
+// follow reads the feed for as long as the login runs. When the feed
+// cannot be read on (410: the inbox rebuilt it, or the cursor is too old),
+// it starts again from now and reconciles every room with the inbox for
+// the time it missed.
 func (c *Client) follow(ctx context.Context) {
 	meta := c.login.Metadata.(*UserLoginMetadata)
 	cursor := meta.Cursor
+	var b backoff
+	pause := func(err error, msg string) {
+		if ctx.Err() != nil {
+			return
+		}
+		sessionUp(c.username, false)
+		wait := b.next(err)
+		c.log().Warn().Err(err).Dur("retry_in", wait).Msg(msg)
+		sleep(ctx, wait)
+	}
 	for ctx.Err() == nil {
 		if cursor == "" {
 			cur, err := c.api().Cursor(ctx)
 			if err != nil {
-				c.log().Err(err).Msg("Could not get a feed cursor")
-				sleep(ctx, 10*time.Second)
+				pause(err, "Could not get a feed cursor")
 				continue
 			}
 			cursor = cur
+			c.saveCursor(ctx, meta, cursor)
 		}
+		c.reconcileIfMarked(ctx)
 		res, err := c.api().Changes(ctx, cursor, 25)
 		if errors.Is(err, ErrResync) {
-			c.log().Warn().Msg("Feed asked for a resync; starting from now")
+			missedFrom := time.UnixMilli(meta.CursorAt)
+			c.log().Warn().Time("missed_from", missedFrom).Msg("The feed cannot be read on from our cursor; starting from now")
 			cursor = ""
+			c.markReconcile(missedFrom, "resync")
 			continue
 		} else if err != nil {
-			if ctx.Err() == nil {
-				c.log().Err(err).Msg("Feed read failed")
-				sleep(ctx, 5*time.Second)
-			}
+			pause(err, "Feed read failed")
 			continue
 		}
+		b.reset()
+		sessionUp(c.username, true)
+		feedRead(c.username)
 		for i := range res.Changes {
 			c.handleChange(ctx, &res.Changes[i])
 		}
 		if res.Cursor != "" && res.Cursor != cursor {
 			cursor = res.Cursor
-			meta.Cursor = cursor
-			if err := c.saveLogin(ctx); err != nil {
-				c.log().Err(err).Msg("Could not save the feed cursor")
-			}
+			c.saveCursor(ctx, meta, cursor)
 		}
 	}
 }
 
-func sleep(ctx context.Context, d time.Duration) {
-	select {
-	case <-ctx.Done():
-	case <-time.After(d):
+func (c *Client) saveCursor(ctx context.Context, meta *UserLoginMetadata, cursor string) {
+	meta.Cursor, meta.CursorAt = cursor, time.Now().UnixMilli()
+	if err := c.saveLogin(ctx); err != nil {
+		c.log().Err(err).Msg("Could not save the feed cursor")
 	}
+}
+
+// markReconcile asks for the rooms to be reconciled with the inbox for
+// what happened from a time on (the earliest asked for wins).
+func (c *Client) markReconcile(from time.Time, why string) {
+	if from.IsZero() || time.Since(from) > 24*time.Hour {
+		from = time.Now().Add(-24 * time.Hour)
+	}
+	// Clocks and the feed's own delay: look a little further back.
+	from = from.Add(-time.Minute)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.reconcileFrom.IsZero() || from.Before(c.reconcileFrom) {
+		c.reconcileFrom = from
+	}
+	metricResyncs.WithLabelValues(c.username, why).Inc()
+}
+
+func (c *Client) reconcileIfMarked(ctx context.Context) {
+	c.mu.Lock()
+	from := c.reconcileFrom
+	c.mu.Unlock()
+	if from.IsZero() {
+		return
+	}
+	if err := c.reconcile(ctx, from); err != nil {
+		c.log().Warn().Err(err).Msg("Reconcile did not finish; trying again after the next feed read")
+		return
+	}
+	c.mu.Lock()
+	if c.reconcileFrom.Equal(from) {
+		c.reconcileFrom = time.Time{}
+	}
+	c.mu.Unlock()
+}
+
+// reconcile brings every room up to date with its conversation's newest
+// messages: what is new since from, and what changed since then on a
+// message the room has (an edit, a reaction, a delete). The usual upsert
+// does it; one with nothing new changes nothing.
+func (c *Client) reconcile(ctx context.Context, from time.Time) error {
+	tids, err := c.roomThreads(ctx)
+	if err != nil {
+		return fmt.Errorf("listing rooms: %w", err)
+	}
+	c.mu.Lock()
+	c.threads, c.rosters = map[int64]*Thread{}, map[int64]*Roster{} // may be stale
+	c.mu.Unlock()
+	limit := max(c.cfg().BackfillLimit, 50)
+	n := 0
+	for _, tid := range tids {
+		t, _, err := c.thread(ctx, tid)
+		if err != nil {
+			return fmt.Errorf("thread %d: %w", tid, err)
+		}
+		if !c.allowed(ctx, t) {
+			continue
+		}
+		msgs, _, err := c.api().Messages(ctx, tid, "", limit)
+		if err != nil {
+			return fmt.Errorf("thread %d messages: %w", tid, err)
+		}
+		for _, m := range msgs {
+			if skip(m) || changedAt(m).Before(from) {
+				continue
+			}
+			if time.UnixMilli(m.Ts).Before(from) && !c.known(ctx, msgID(m)) {
+				continue // older than the gap and never in the room: not ours to add
+			}
+			c.queueUpsert(t, m)
+			n++
+		}
+	}
+	c.log().Info().Int("rooms", len(tids)).Int("messages", n).Time("from", from).Msg("Reconciled the rooms with the inbox")
+	return nil
+}
+
+// changedAt is when a message last changed, as far as the bridge shows it.
+func changedAt(m *Message) time.Time {
+	at := m.Ts
+	if m.Edited != nil {
+		at = max(at, m.Edited.At)
+	}
+	if m.Deleted != nil {
+		at = max(at, m.Deleted.At)
+	}
+	for _, r := range m.Reactions {
+		at = max(at, r.Ts)
+	}
+	return time.UnixMilli(at)
 }
 
 func (c *Client) thread(ctx context.Context, tid int64) (*Thread, *Roster, error) {
@@ -409,13 +554,26 @@ func (c *Client) handleChange(ctx context.Context, ch *Change) {
 			return
 		}
 		var m Message
-		if json.Unmarshal(ch.Data, &m) != nil || m.ThreadID == 0 || m.NumberID != c.cfg().NumberID {
+		if json.Unmarshal(ch.Data, &m) != nil || m.ThreadID == 0 {
+			return
+		}
+		if c.cfg().number(m.NumberID) == nil {
+			metricMessages.WithLabelValues(m.NumberID, "filtered").Inc()
 			return
 		}
 		t, _, err := c.thread(ctx, m.ThreadID)
-		if err != nil || !c.allowed(ctx, t) {
+		if err != nil {
+			metricMessages.WithLabelValues(m.NumberID, "dropped").Inc()
+			c.log().Err(err).Int64("thread_id", m.ThreadID).Str("l2d_message_id", m.ID).
+				Msg("Could not look up a message's conversation; the rooms will be reconciled")
+			c.markReconcile(time.UnixMilli(min(m.Ts, time.Now().UnixMilli())), "lookup")
 			return
 		}
+		if !c.allowed(ctx, t) {
+			metricMessages.WithLabelValues(m.NumberID, "filtered").Inc()
+			return
+		}
+		metricMessages.WithLabelValues(m.NumberID, "bridged").Inc()
 		c.queueUpsert(t, &m)
 	}
 }
@@ -441,7 +599,7 @@ func (c *Client) handleDelete(ctx context.Context, ch *Change) {
 	}
 	c.emit(&simplevent.MessageRemove{
 		EventMeta:     simplevent.EventMeta{Type: bridgev2.RemoteEventMessageRemove, PortalKey: c.portalKey(t.ID)},
-		TargetMessage: networkid.MessageID(key.ID),
+		TargetMessage: waID(key.NumberID, key.ID),
 		OnlyForMe:     true,
 	})
 }
@@ -523,7 +681,7 @@ func (c *Client) convert(m *Message) *bridgev2.ConvertedMessage {
 		Type: event.EventMessage, Content: content(m), DBMetadata: metaOf(m),
 	}}}
 	if m.Reply != nil && m.Reply.To != "" {
-		cm.ReplyTo = &networkid.MessageOptionalPartID{MessageID: networkid.MessageID(m.Reply.To)}
+		cm.ReplyTo = &networkid.MessageOptionalPartID{MessageID: waID(m.NumberID, m.Reply.To)}
 	}
 	return cm
 }
@@ -591,7 +749,7 @@ func (c *Client) handleExisting(ctx context.Context, portal *bridgev2.Portal, in
 func (c *Client) reactorOf(t *Thread, r Reacted) bridgev2.EventSender {
 	if r.FromMe {
 		if r.SentBy == "" {
-			return bridgev2.EventSender{Sender: c.numberID()}
+			return bridgev2.EventSender{Sender: numberGhost(t.NumberID)}
 		}
 		return c.teamSender(r.SentBy, r.Name)
 	}
@@ -625,8 +783,8 @@ func (c *Client) reactionSync(t *Thread, m *Message, target networkid.MessageID)
 // --- rooms and people ----------------------------------------------------------
 
 func (c *Client) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
-	if digits, ok := pendingDigits(portal); ok {
-		return c.pendingChatInfo(ctx, digits), nil
+	if number, digits, ok := c.pendingChat(portal); ok {
+		return c.pendingChatInfo(ctx, number, digits), nil
 	}
 	tid, err := threadOf(portal)
 	if err != nil {
@@ -640,7 +798,7 @@ func (c *Client) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) (*bri
 	members := c.baseMembers()
 	info := &bridgev2.ChatInfo{
 		Name:        ptr.Ptr(firstOf(t.Title, t.ContactName, t.Phone)),
-		Topic:       ptr.Ptr(fmt.Sprintf("LeadToDeed %s · %s · thread %d", c.cfg().Tenant, c.cfg().NumberID, t.ID)),
+		Topic:       ptr.Ptr(fmt.Sprintf("LeadToDeed %s · %s · thread %d", c.cfg().Tenant, t.NumberID, t.ID)),
 		CanBackfill: true,
 		Members:     &bridgev2.ChatMemberList{IsFull: true},
 	}
@@ -709,6 +867,9 @@ func remoteID(msg *database.Message) string {
 	if meta, ok := msg.Metadata.(*MessageMetadata); ok && meta != nil && meta.RemoteID != "" {
 		return meta.RemoteID
 	}
+	if _, id, ok := strings.Cut(string(msg.ID), "/"); ok {
+		return id
+	}
 	return string(msg.ID)
 }
 
@@ -718,8 +879,8 @@ func (c *Client) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMe
 	default:
 		return nil, fmt.Errorf("only text can be sent to WhatsApp from here for now")
 	}
-	if digits, ok := pendingDigits(msg.Portal); ok {
-		return c.startChat(ctx, msg, digits)
+	if number, digits, ok := c.pendingChat(msg.Portal); ok {
+		return c.startChat(ctx, msg, number, digits)
 	}
 	tid, err := threadOf(msg.Portal)
 	if err != nil {
@@ -814,7 +975,7 @@ func (c *Client) HandleMatrixReadReceipt(ctx context.Context, msg *bridgev2.Matr
 // --- backfill --------------------------------------------------------------------
 
 func (c *Client) FetchMessages(ctx context.Context, p bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
-	if _, ok := pendingDigits(p.Portal); ok {
+	if _, _, ok := c.pendingChat(p.Portal); ok {
 		return &bridgev2.FetchMessagesResponse{Forward: p.Forward}, nil
 	}
 	tid, err := threadOf(p.Portal)

@@ -52,6 +52,8 @@ type Fake struct {
 	epoch    int
 	nextID   int64
 	requests []Request
+	failures []*failure
+	failed   int
 
 	// ContractErrors collects every request or response the published
 	// document does not allow (filled by Start).
@@ -89,8 +91,64 @@ func (f *Fake) Handler() http.Handler {
 }
 
 // Start serves the fake, every exchange checked against the contract.
+// Failures set with FailNext come before the contract: an overloaded
+// inbox's proxy does not answer by it.
 func (f *Fake) Start() *httptest.Server {
-	return httptest.NewServer(f.validating(f.Handler()))
+	return httptest.NewServer(f.failing(f.validating(f.Handler())))
+}
+
+type failure struct {
+	path       string
+	n, status  int
+	retryAfter string
+}
+
+// FailNext makes the next n requests whose path contains path answer
+// status (with Retry-After when retryAfter is set). n < 0 is until Heal.
+func (f *Fake) FailNext(path string, n, status int, retryAfter string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failures = append(f.failures, &failure{path: path, n: n, status: status, retryAfter: retryAfter})
+}
+
+// Heal ends every failure FailNext set.
+func (f *Fake) Heal() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failures = nil
+}
+
+// Failed is how many requests a failure answered.
+func (f *Fake) Failed() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.failed
+}
+
+func (f *Fake) failing(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		var hit *failure
+		for _, fl := range f.failures {
+			if fl.n != 0 && strings.Contains(r.URL.Path, fl.path) {
+				hit = fl
+				if fl.n > 0 {
+					fl.n--
+				}
+				f.failed++
+				break
+			}
+		}
+		f.mu.Unlock()
+		if hit == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if hit.retryAfter != "" {
+			w.Header().Set("Retry-After", hit.retryAfter)
+		}
+		writeError(w, hit.status, "unavailable", "Try again later.", nil)
+	})
 }
 
 // --- setting the scene -----------------------------------------------------------
@@ -105,7 +163,9 @@ func (f *Fake) AddThread(t Thread) *Thread {
 		f.nextID++
 		t.Id = f.nextID
 	}
-	t.NumberId = f.NumberID
+	if t.NumberId == "" {
+		t.NumberId = f.NumberID // another number of the tenant when set
+	}
 	if t.CreatedAt.IsZero() {
 		t.CreatedAt = f.now()
 	}
@@ -210,6 +270,9 @@ func (f *Fake) store(threadID int64, m Message) *Message {
 	}
 	m.ThreadId = threadID
 	m.NumberId = f.NumberID
+	if t := f.threads[threadID]; t != nil {
+		m.NumberId = t.NumberId
+	}
 	m.Sort = fmt.Sprintf("%016d.%016d.%s", m.Ts, f.nextID, m.Id)
 	if m.Mentions == nil {
 		m.Mentions = []Mention{}
@@ -274,7 +337,11 @@ func (f *Fake) remove(threadID int64, id string) {
 	}
 	f.seq++
 	key := &SyncChange_Key{}
-	_ = key.FromMessageKey(MessageKey{Id: id, NumberId: f.NumberID})
+	number := f.NumberID
+	if t := f.threads[threadID]; t != nil {
+		number = t.NumberId
+	}
+	_ = key.FromMessageKey(MessageKey{Id: id, NumberId: number})
 	tid := threadID
 	f.changes = append(f.changes, SyncChange{Seq: f.seq, Kind: SyncChangeKindMessage, Op: SyncChangeOpDelete, Key: key, ThreadId: &tid})
 	close(f.changed)
@@ -662,6 +729,9 @@ func (f *Fake) Search(w http.ResponseWriter, r *http.Request, tenant Tenant, par
 	defer f.mu.Unlock()
 	chats := []int64{}
 	for id, t := range f.threads {
+		if params.NumberId != nil && *params.NumberId != "" && t.NumberId != *params.NumberId {
+			continue
+		}
 		if digits != "" && strings.Contains(strings.TrimPrefix(t.Phone, "+"), digits) {
 			chats = append(chats, id)
 		}
@@ -687,7 +757,7 @@ func (f *Fake) StartChat(w http.ResponseWriter, r *http.Request, tenant Tenant, 
 	}
 	phone := str(body, "phone")
 	f.mu.Unlock()
-	t := f.AddThread(Thread{Phone: phone, ChatId: strings.TrimPrefix(phone, "+") + "@c.us", ContactName: phone})
+	t := f.AddThread(Thread{Phone: phone, ChatId: strings.TrimPrefix(phone, "+") + "@c.us", ContactName: phone, NumberId: str(body, "number_id")})
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	m := f.store(t.Id, Message{LocalId: localID, Text: str(body, "text"), FromMe: true, SentBy: &SentBy{Username: sub, Name: sub}, Signed: sub})

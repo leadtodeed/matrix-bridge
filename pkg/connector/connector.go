@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"go.mau.fi/util/configupgrade"
@@ -31,6 +32,15 @@ func (c *Connector) Init(br *bridgev2.Bridge) { c.br = br }
 // a LeadToDeed app session whose first refresh token is in the config and
 // every rotation after it in the bridge's own database.
 func (c *Connector) Start(ctx context.Context) error {
+	if c.Cfg.Metrics.Listen != "" {
+		if err := serveMetrics(c.Cfg.Metrics.Listen, c.br.Log); err != nil {
+			return err
+		}
+		c.br.Log.Info().Str("listen", c.Cfg.Metrics.Listen).Msg("Serving metrics")
+	}
+	if err := c.numberMessageIDs(ctx); err != nil {
+		return err
+	}
 	for _, lc := range c.Cfg.Logins {
 		if lc.RefreshToken == "" && c.Cfg.JWT.Secret == "" {
 			continue
@@ -44,7 +54,7 @@ func (c *Connector) Start(ctx context.Context) error {
 		}
 		_, err = user.NewLogin(ctx, &database.UserLogin{
 			ID:         loginID(lc.Username),
-			RemoteName: fmt.Sprintf("%s (%s, %s)", lc.Email, c.Cfg.Tenant, c.Cfg.NumberID),
+			RemoteName: fmt.Sprintf("%s (%s, %s)", lc.Email, c.Cfg.Tenant, strings.Join(c.Cfg.numberIDs(), ", ")),
 			Metadata:   &UserLoginMetadata{Username: lc.Username, RefreshToken: lc.RefreshToken},
 		}, nil)
 		if err != nil {
@@ -96,6 +106,34 @@ func (c *Connector) dropPerLoginPortals(ctx context.Context) error {
 	return nil
 }
 
+// numberMessageIDs puts the number into the ids of messages bridged by
+// 0.x, which bridged one number and keyed WhatsApp's ids bare: they are
+// that number's, the first in the config. Once, in one transaction;
+// reactions follow their message (ON UPDATE CASCADE).
+func (c *Connector) numberMessageIDs(ctx context.Context) error {
+	const done = database.Key("l2d_message_ids_numbered")
+	if c.br.DB.KV.Get(ctx, done) != "" || len(c.Cfg.Numbers) == 0 {
+		return nil
+	}
+	number := c.Cfg.Numbers[0].ID
+	err := c.br.DB.DoTxn(ctx, nil, func(ctx context.Context) error {
+		for _, tc := range [][2]string{{"message", "id"}, {"message", "reply_to_id"}, {"message", "thread_root_id"},
+			{"backfill_task", "oldest_message_id"}} {
+			res, err := c.br.DB.Exec(ctx, fmt.Sprintf(`UPDATE %[1]s SET %[2]s = $2 || '/' || %[2]s
+				WHERE bridge_id = $1 AND %[2]s IS NOT NULL AND %[2]s <> '' AND %[2]s NOT LIKE 'l:%%' AND strpos(%[2]s, '/') = 0`, tc[0], tc[1]),
+				c.br.ID, number)
+			if err != nil {
+				return fmt.Errorf("numbering %s.%s: %w", tc[0], tc[1], err)
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				c.br.Log.Info().Str("column", tc[0]+"."+tc[1]).Int64("rows", n).Str("number", number).Msg("Put the number into 0.x message ids")
+			}
+		}
+		return c.br.DB.KV.SetWithError(ctx, done, number)
+	})
+	return err
+}
+
 // primary is the login with a session, the one puppets send through.
 func (c *Connector) primary() *Client {
 	for _, lc := range c.Cfg.Logins {
@@ -137,6 +175,9 @@ type UserLoginMetadata struct {
 	Puppet       bool   `json:"puppet,omitempty"`
 	RefreshToken string `json:"refresh_token"`
 	Cursor       string `json:"cursor"`
+	// When the cursor was last moved on (Unix ms): what a 410 missed is
+	// from here.
+	CursorAt int64 `json:"cursor_at,omitempty"`
 }
 
 // MessageMetadata is what a message said when it was last bridged, so an
@@ -175,6 +216,23 @@ func (c *Connector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin
 		return err == nil && p != nil && p.MXID != ""
 	}
 	cl.saveLogin = login.Save
+	cl.roomThreads = func(ctx context.Context) ([]int64, error) {
+		portals, err := c.br.GetAllPortalsWithMXID(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var out []int64
+		for _, p := range portals {
+			if tid, err := threadOf(p); err == nil && p.Receiver == "" {
+				out = append(out, tid)
+			}
+		}
+		return out, nil
+	}
+	cl.known = func(ctx context.Context, id networkid.MessageID) bool {
+		m, err := c.br.DB.Message.GetFirstPartByID(ctx, login.ID, id)
+		return err == nil && m != nil
+	}
 	if meta.Puppet {
 		login.Client = cl
 		return nil

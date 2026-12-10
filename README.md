@@ -28,12 +28,27 @@ From Matrix: text (with replies), edits, deletes, reactions and read marks. File
 are refused; files from WhatsApp arrive as a line like `[📷 photo] caption`.
 
 **Starting a chat**: `!l2d start-chat +447700900123` in a DM with the bridge bot (`@l2dbot`), or a
-DM in Element with a contact's ghost. Somebody the number already talks to gets their
+DM in Element with a contact's ghost. It goes from the login's number (`logins[].number`, else
+the first of `numbers`); `!l2d start-chat wa-s2:+447700900123` picks another. Somebody the number already talks to gets their
 conversation's room with its history; somebody new gets an empty room, and the first message
 written there starts the WhatsApp chat, after which the room moves onto it.
 
-**What is bridged**: `allowed_threads`, any 1:1 chat with one of `test_numbers`, and any chat
-started from Matrix (a conversation with a room stays bridged). Nothing else on the number.
+**What is bridged**: of each of `numbers`, everything (`all: true`) or only its
+`allowed_threads`, any 1:1 chat with one of its `test_numbers`, and any chat started from
+Matrix (a conversation with a room stays bridged). Nothing on other numbers.
+
+**When the inbox is away**: requests that fail for a passing reason (no answer, 429, 5xx) are
+tried again with backoff, honouring `Retry-After`; sign-in keeps trying until the inbox answers
+and stops only when it refuses the session. If the feed cannot be read on afterwards (410), or a
+change could not be looked up, every room is reconciled with its conversation's newest messages:
+what is new is posted, and edits, reactions and deletes made in the gap are applied.
+
+**Metrics**: with `metrics.listen` set, Prometheus metrics at `/metrics`:
+`matrix_bridge_session_up`, `matrix_bridge_feed_last_read_timestamp_seconds`,
+`matrix_bridge_resyncs_total`, `matrix_bridge_messages_total` (by number and outcome),
+`matrix_bridge_api_requests_total` and `matrix_bridge_api_retries_total`. Worth alerting on:
+`matrix_bridge_session_up == 0`, and `time() - matrix_bridge_feed_last_read_timestamp_seconds > 120`
+(the feed is a 25-second long poll, so a healthy bridge reads it at least that often).
 
 ## The inbox's apps API: what bites
 
@@ -108,9 +123,9 @@ matrix_bridge_l2d_messages_network_config:   # pkg/connector/example-config.yaml
   identity_url: https://id.example.com
   client_id: <the app's native client id>   # or jwt: {secret, audience, ttl} and no refresh_token
   tenant: acme
-  number_id: wa-s1
-  allowed_threads: [101, 102]
-  test_numbers: ["+447700900123"]
+  numbers:
+    - {id: wa-s1, allowed_threads: [101, 102], test_numbers: ["+447700900123"]}
+    - {id: wa-s2, all: true}
   logins:
     - mxid: "@alice:example.com"
       username: alice

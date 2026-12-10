@@ -16,14 +16,17 @@ jwt:
   ttl: 1h
 user_agent: l2d-matrix-bridge/0.1
 
-# The tenant and the number (its session id in the inbox) whose conversations are bridged.
+# The tenant, and its numbers whose conversations are bridged. A number is
+# its session id in the inbox (wa-s1). Of each number: every conversation
+# (all: true), or only these threads, any 1:1 chat with a test number, and
+# any chat started from Matrix. The first number is where chats started
+# from Matrix go, unless a login names its own.
 tenant: acme
-number_id: wa-s1
-
-# Only these conversations (thread ids), plus any 1:1 chat with one of
-# test_numbers, plus any chat started from Matrix.
-allowed_threads: []
-test_numbers: []
+numbers:
+  - id: wa-s1
+    all: false
+    allowed_threads: []
+    test_numbers: []
 
 # Messages copied into a room when it is created.
 backfill_limit: 50
@@ -35,6 +38,8 @@ logins:
     username: alice
     email: alice@example.com
     refresh_token: ""
+    # The number this person starts chats from; empty is the first one.
+    number: ""
 
 # Matrix users invited into every room, writing through the relay login.
 invite_users: []
@@ -50,3 +55,7 @@ sender_names: {}
 
 # The name of the space of bridged rooms; empty keeps bridgev2's.
 space_name: ""
+
+# Prometheus metrics at http://<listen>/metrics; empty serves none.
+metrics:
+  listen: ""

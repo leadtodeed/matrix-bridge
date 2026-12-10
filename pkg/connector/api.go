@@ -126,8 +126,11 @@ type syncResponse struct {
 var ErrResync = errors.New("resync")
 
 type apiError struct {
-	Status int
-	Body   string
+	Status     int
+	Body       string
+	RetryAfter time.Duration
+	// The refresh of an app session was refused, not a request with it.
+	refresh bool
 }
 
 func (e *apiError) Error() string { return fmt.Sprintf("HTTP %d: %s", e.Status, e.Body) }
@@ -185,7 +188,7 @@ func decode(resp *http.Response, into any) error {
 	}
 	if resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return &apiError{Status: resp.StatusCode, Body: string(b)}
+		return &apiError{Status: resp.StatusCode, Body: string(b), RetryAfter: retryAfter(resp.Header)}
 	}
 	if into == nil || resp.StatusCode == http.StatusNoContent {
 		return nil
@@ -224,6 +227,10 @@ func (s *Session) access(ctx context.Context) (string, error) {
 		RefreshToken string `json:"refresh_token"`
 	}
 	if err = decode(resp, &out); err != nil {
+		var ae *apiError
+		if errors.As(err, &ae) {
+			ae.refresh = true
+		}
 		return "", fmt.Errorf("refresh: %w", err)
 	}
 	s.accessToken, s.accessExpires = out.AccessToken, time.Now().Add(time.Duration(out.ExpiresIn)*time.Second)
@@ -239,20 +246,52 @@ func (s *Session) access(ctx context.Context) (string, error) {
 }
 
 func (s *Session) api(ctx context.Context, method, path string, body, into any) error {
-	resp, err := s.do(ctx, method, s.cfg.MessagesURL, "/api/v1/tenants/"+url.PathEscape(s.cfg.Tenant)+path, body, true)
-	if err != nil {
-		return err
+	return s.call(ctx, method, "/api/v1/tenants/"+url.PathEscape(s.cfg.Tenant)+path, body, into)
+}
+
+// call is one request to the inbox, tried again in place when it failed
+// for a passing reason and the wait is short. Every write the bridge makes
+// is safe to repeat: a send carries its local_id, which the inbox takes
+// once; an edit, reaction, delete or read sets a state. A 401 drops the
+// access token and tries once more with a fresh one.
+func (s *Session) call(ctx context.Context, method, path string, body, into any) error {
+	var b backoff
+	reauthed := false
+	for attempt := 0; ; attempt++ {
+		resp, err := s.do(ctx, method, s.cfg.MessagesURL, path, body, true)
+		if err == nil {
+			metricRequests.WithLabelValues(strconv.Itoa(resp.StatusCode)).Inc()
+			err = decode(resp, into)
+		} else if ctx.Err() == nil {
+			metricRequests.WithLabelValues("network").Inc()
+		}
+		var ae *apiError
+		switch {
+		case err == nil || ctx.Err() != nil:
+			return err
+		case errors.As(err, &ae) && ae.Status == http.StatusUnauthorized && !ae.refresh && !reauthed:
+			reauthed = true
+			s.mu.Lock()
+			s.accessToken = ""
+			s.mu.Unlock()
+			continue
+		case !transient(err) || attempt >= inlineRetries:
+			return err
+		}
+		wait := b.next(err)
+		if wait > inlineWaitMax {
+			return err
+		}
+		metricRetries.WithLabelValues(reason(err)).Inc()
+		if !sleep(ctx, wait) {
+			return ctx.Err()
+		}
 	}
-	return decode(resp, into)
 }
 
 func (s *Session) Me(ctx context.Context) (map[string]any, error) {
-	resp, err := s.do(ctx, http.MethodGet, s.cfg.MessagesURL, "/api/v1/me", nil, true)
-	if err != nil {
-		return nil, err
-	}
 	var out map[string]any
-	return out, decode(resp, &out)
+	return out, s.call(ctx, http.MethodGet, "/api/v1/me", nil, &out)
 }
 
 // Cursor is a fresh place in the feed: the first page of the snapshot
