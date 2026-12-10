@@ -343,6 +343,8 @@ func (s *Session) StartChat(ctx context.Context, numberID, phone, localID, text 
 	}
 	err := s.api(ctx, http.MethodPost, "/chats", map[string]any{
 		"local_id": localID, "number_id": numberID, "phone": phone, "text": text,
+		// Required by the contract: who the new contact is, until they have a name.
+		"name": phone,
 	}, &out)
 	if err == nil && out.Thread == nil {
 		err = fmt.Errorf("the new chat came back without its conversation")
