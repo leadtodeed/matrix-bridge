@@ -44,7 +44,7 @@ var (
 
 const (
 	name        = "matrix-bridge"
-	baseVersion = "0.1.0"
+	baseVersion = "1.0.0-rc.1"
 	url         = "https://github.com/lead2deed/matrix-bridge"
 	// The proof of concept's databases belong to this owner; keep it.
 	dbOwner = "megabridge/l2d-bridge"
@@ -77,7 +77,7 @@ func main() {
 		return
 	}
 
-	conn := &connector.Connector{}
+	conn := &connector.Connector{Version: ver.FormattedVersion}
 	if genExample {
 		os.Exit(writeExample(conn, configPath))
 	}

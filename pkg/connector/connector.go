@@ -22,6 +22,8 @@ import (
 type Connector struct {
 	br  *bridgev2.Bridge
 	Cfg Config
+	// The bridge's version, for its User-Agent and the session's device.
+	Version string
 }
 
 var _ bridgev2.NetworkConnector = (*Connector)(nil)
@@ -252,6 +254,7 @@ func (c *Connector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin
 	}
 	cl.sess = &Session{
 		cfg:          &c.Cfg,
+		version:      c.Version,
 		http:         &http.Client{Timeout: 60 * time.Second},
 		username:     meta.Username,
 		email:        email,

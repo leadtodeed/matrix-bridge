@@ -4,3 +4,10 @@ version = 1
 path = ["go.mod", "go.sum", "NOTICE", "LICENSE"]
 SPDX-FileCopyrightText = "2026 LeadToDeed Ltd"
 SPDX-License-Identifier = "Apache-2.0"
+
+# L2D's published contract, and the code oapi-codegen generates from it:
+# neither can carry a header (JSON; regenerated).
+[[annotations]]
+path = ["internal/fakel2d/l2d-openapi.json", "internal/fakel2d/api.gen.go"]
+SPDX-FileCopyrightText = "2026 LeadToDeed Ltd"
+SPDX-License-Identifier = "Apache-2.0"

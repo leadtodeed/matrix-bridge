@@ -154,8 +154,9 @@ func (e *apiError) Error() string { return fmt.Sprintf("HTTP %d: %s", e.Status, 
 // refresh token that replaces itself on every use. save is called with each
 // rotated refresh token so a restart does not hold a dead one.
 type Session struct {
-	cfg  *Config
-	http *http.Client
+	cfg     *Config
+	http    *http.Client
+	version string
 
 	// With cfg.JWT.Secret the session signs tenant tokens for this person
 	// instead of refreshing an app session.
@@ -187,7 +188,7 @@ func (s *Session) do(ctx context.Context, method, base, path string, body any, a
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", s.cfg.UserAgent)
+	req.Header.Set("User-Agent", s.userAgent())
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
@@ -254,7 +255,7 @@ func (s *Session) access(ctx context.Context) (string, error) {
 		"client_id":     s.cfg.ClientID,
 		"refresh_token": s.refreshToken,
 		"device": map[string]string{
-			"id": "matrix-bridge", "label": "Matrix bridge", "os": "Linux", "app_version": "0.1.0",
+			"id": "matrix-bridge", "label": "Matrix bridge", "os": "Linux", "app_version": firstOf(s.version, "dev"),
 		},
 	}, false)
 	if err != nil {
@@ -451,4 +452,13 @@ func (s *Session) PutBlob(ctx context.Context, data []byte, filename, mimetype s
 	ref := &BlobRef{SHA256: hex.EncodeToString(sum[:]), Filename: filename, Mimetype: mimetype}
 	q := url.Values{"filename": {filename}, "mimetype": {mimetype}}
 	return ref, s.api(ctx, http.MethodPut, "/blobs/"+ref.SHA256+"?"+q.Encode(), data, nil)
+}
+
+// userAgent is the configured one, else matrix-bridge/<version>. Cloudflare
+// in front of the inbox refuses some library defaults.
+func (s *Session) userAgent() string {
+	if s.cfg.UserAgent != "" {
+		return s.cfg.UserAgent
+	}
+	return "matrix-bridge/" + firstOf(s.version, "dev")
 }

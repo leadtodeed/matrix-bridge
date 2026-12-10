@@ -14,7 +14,8 @@ jwt:
   secret: ""
   audience: acme.example.com
   ttl: 1h
-user_agent: l2d-matrix-bridge/0.1
+# Empty sends matrix-bridge/<version>.
+user_agent: ""
 
 # The tenant, and its numbers whose conversations are bridged. A number is
 # its session id in the inbox (wa-s1). Of each number: every conversation

@@ -8,13 +8,13 @@ SPDX-License-Identifier: Apache-2.0
 
 A [mautrix bridgev2](https://pkg.go.dev/maunium.net/go/mautrix/bridgev2) connector for the
 LeadToDeed inbox (l2d/messages), which holds a team's WhatsApp conversations per number. One
-Matrix room per conversation on one number of a tenant; the rooms are shared, so everybody
-invited sees the same one.
+Matrix room per conversation on the bridged numbers of a tenant; the rooms are shared, so
+everybody invited sees the same one.
 
-**Status:** pre-1.0, imported from a proof of concept that ran on
-[matrix-docker-ansible-deploy](https://github.com/spantaleev/matrix-docker-ansible-deploy).
-v1.0.0 adds media both ways, several numbers per bridge, reconciliation, metrics and tests;
-see [CHANGELOG.md](CHANGELOG.md).
+**Status:** v1.0.0 release candidate, grown from a proof of concept that ran on
+[matrix-docker-ansible-deploy](https://github.com/spantaleev/matrix-docker-ansible-deploy). See
+[CHANGELOG.md](CHANGELOG.md), [configuration](docs/configuration.md) and
+[operations](docs/operations.md) (running it, signing in, secrets, metrics, limitations).
 
 | In the inbox | In Matrix |
 | --- | --- |
@@ -40,18 +40,10 @@ written there starts the WhatsApp chat, after which the room moves onto it.
 `allowed_threads`, any 1:1 chat with one of its `test_numbers`, and any chat started from
 Matrix (a conversation with a room stays bridged). Nothing on other numbers.
 
-**When the inbox is away**: requests that fail for a passing reason (no answer, 429, 5xx) are
-tried again with backoff, honouring `Retry-After`; sign-in keeps trying until the inbox answers
-and stops only when it refuses the session. If the feed cannot be read on afterwards (410), or a
-change could not be looked up, every room is reconciled with its conversation's newest messages:
-what is new is posted, and edits, reactions and deletes made in the gap are applied.
-
-**Metrics**: with `metrics.listen` set, Prometheus metrics at `/metrics`:
-`matrix_bridge_session_up`, `matrix_bridge_feed_last_read_timestamp_seconds`,
-`matrix_bridge_resyncs_total`, `matrix_bridge_messages_total` (by number and outcome),
-`matrix_bridge_api_requests_total` and `matrix_bridge_api_retries_total`. Worth alerting on:
-`matrix_bridge_session_up == 0`, and `time() - matrix_bridge_feed_last_read_timestamp_seconds > 120`
-(the feed is a 25-second long poll, so a healthy bridge reads it at least that often).
+**When the inbox is away**: requests are tried again with backoff, honouring `Retry-After`; after
+a gap in the feed every room is reconciled with the inbox, so nothing in between is lost
+([operations](docs/operations.md#when-the-inbox-is-away)). Prometheus metrics with
+`metrics.listen` ([operations](docs/operations.md#metrics-and-alerts)).
 
 ## The inbox's apps API: what bites
 
@@ -63,90 +55,29 @@ bridge DB) and the conversation routes. Things that are not obvious from the rou
   bridged (text, reactions, deleted, read) and turns the difference into Matrix events.
 - **A send is a placeholder first** (`pending-…`), then WhatsApp's message under another id.
   Messages are keyed by their `local_id` when they have one, so both are one message; `pending-`
-  rows and an agent's unsent `draft`s are skipped.
+  rows and an agent's unsent `draft`s are skipped. Other messages are keyed by WhatsApp's id under
+  their number (`wa-s1/<id>`): two numbers in one group see the same id.
 - **`local_id` is at most 64 letters, digits and dashes.** A Matrix event id is not one; the
   bridge sends a hash of it, so a retried event is still one message.
 - **`410` means resync**: the cursor cannot be read on from. The bridge takes a fresh cursor
-  (from the first page of a snapshot) and goes on, so changes in between are not seen.
+  (from the first page of a snapshot) and reconciles its rooms with each conversation's newest
+  messages, as the feed alone would miss what happened in between.
+- **A file goes up first**, under the sha256 of its bytes (`PUT …/blobs/{sha256}`), and is then
+  sent by name (`attachment`). A file from WhatsApp may still be on its way into the inbox
+  (`media.state: fetching`); the message is upserted again when it is `stored`.
 - **There is no empty conversation.** `POST …/chats` creates one by sending its first message.
 - **Search matches digits anywhere in a number**; the bridge checks the thread's own number.
 
-## Signing in
-
-Two ways, per bridge:
-
-**A tenant JWT** (`network.jwt`), when the inbox accepts the tenant's shared HS256 secret: each
-login signs its own short tokens, `aud` the tenant's audience and `sub` its `username` (sends are
-signed with it in the inbox), plus `email`. No refresh token, nothing to sign in to:
-
-```yaml
-jwt: {secret: "<the tenant's secret>", audience: acme.example.com, ttl: 1h}
-logins:
-  - {mxid: "@alice:example.com", username: alice, email: alice@example.com}
-```
-
-**An app session**, otherwise. The bridge holds a session of the inbox's mobile app, from identity's native (PKCE) sign-in:
-a short-lived access token and a refresh token that is replaced on every use; the bridge keeps
-the latest in its database. `tools/l2d-signin.py` gets the first one:
+## Development
 
 ```sh
-export L2D_IDENTITY_URL=https://id.example.com L2D_MESSAGES_URL=https://messages.example.com \
-       L2D_CLIENT_ID=<the app's native client id>
-python3 tools/l2d-signin.py start alice@example.com   # open the link, sign in
-python3 tools/l2d-signin.py finish 'https://id.example.com/auth/native/callback/…?code=…&state=…'  # within 60 s
-python3 tools/l2d-signin.py handoff                   # after deploying: the bridge owns it now
+go test -tags goolm ./...        # against a fake inbox generated from its OpenAPI document
+MATRIX_BRIDGE_TEST_DATABASE_URL=postgres://localhost/matrix_bridge_test?sslmode=disable \
+  go test -tags goolm ./...      # also the database migration, on a throwaway database
+go generate ./internal/fakel2d   # after replacing internal/fakel2d/l2d-openapi.json
+./build.sh                       # the image, for this machine's platform
 ```
 
-The link needs the email (`login_hint`), as the app asks for it first. After `handoff` the helper
-refuses to refresh: a rotated-away refresh token used again ends the whole session. The session
-is listed on the person's account as "Matrix bridge" and can be revoked there.
-
-**Relay and puppets.** A Matrix user without a session (`invite_users`) is invited into every room
-and writes through a login named in `bridge.relay.default_relays`, without a name prefix: in
-Matrix it is theirs, in the inbox it is signed by the login's person. Listing their inbox
-username under `puppets` also posts what they wrote in the inbox as their Matrix user.
-
-## Building and deploying
-
-```sh
-ARCH=arm64 ./build.sh ubuntu@matrix.example.com ~/.ssh/id_ed25519   # one platform, `docker load`ed on the host
-just run-tags setup-l2d-bridge,start
-```
-
-With matrix-docker-ansible-deploy, a role (`matrix-bridge-l2d-messages`, in the proof of
-concept's fork) writes the config, the appservice registration and the systemd unit. Hooking it into Synapse, Postgres and the service manager is done from the
-inventory (what `group_vars` does for an upstream bridge):
-
-```yaml
-matrix_bridge_l2d_messages_enabled: true
-matrix_appservice_double_puppet_enabled: true
-matrix_bridge_l2d_messages_relay_default_relays: ["l2d:alice"]
-matrix_bridge_l2d_messages_network_config:   # pkg/connector/example-config.yaml
-  messages_url: https://messages.example.com
-  identity_url: https://id.example.com
-  client_id: <the app's native client id>   # or jwt: {secret, audience, ttl} and no refresh_token
-  tenant: acme
-  numbers:
-    - {id: wa-s1, allowed_threads: [101, 102], test_numbers: ["+447700900123"]}
-    - {id: wa-s2, all: true}
-  logins:
-    - mxid: "@alice:example.com"
-      username: alice
-      email: alice@example.com
-      refresh_token: "{{ (lookup('ansible.builtin.file', playbook_dir ~ '/inventory/l2d-native/session.json') | from_json).refresh_token }}"
-  invite_users: ["@bob:example.com"]
-  puppets:
-    - {mxid: "@bob:example.com", username: bob@example.com}
-  sender_names: {autoreply: Auto-reply}
-  space_name: "Acme · +447700900123"
-
-matrix_synapse_container_extra_arguments:
-  - "--mount type=bind,src={{ matrix_bridge_l2d_messages_config_path }}/registration.yaml,dst=/matrix-l2d-bridge-registration.yaml,ro"
-matrix_synapse_app_service_config_files: [/matrix-l2d-bridge-registration.yaml]
-postgres_managed_databases_additional:
-  - {name: "{{ matrix_bridge_l2d_messages_database_name }}", username: "{{ matrix_bridge_l2d_messages_database_username }}", password: "{{ matrix_bridge_l2d_messages_database_password }}"}
-devture_systemd_service_manager_services_list_additional:
-  - {name: matrix-l2d-bridge.service, priority: 2200, groups: [matrix, bridges, l2d-bridge]}
-```
-
-Logs: `journalctl -fu matrix-l2d-bridge` on the host.
+`internal/fakel2d` serves the routes the bridge uses from types generated by oapi-codegen; every
+request and response in the tests is checked against the inbox's published document, so the
+bridge, the fake and the contract cannot drift apart unnoticed.

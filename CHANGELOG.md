@@ -9,7 +9,7 @@ SPDX-License-Identifier: Apache-2.0
 All notable changes to this project are written down here. Versions follow
 [Semantic Versioning](https://semver.org); each release's notes carry its image digest.
 
-## Unreleased
+## v1.0.0-rc.1 (2026-12-10)
 
 - Imported from the l2d-bridge proof of concept and relicensed under Apache-2.0.
 - Own entry point instead of mautrix-go's mxmain, which linked a GPL-3.0 library: the binary
@@ -37,3 +37,9 @@ All notable changes to this project are written down here. Versions follow
   `deleted_messages: redact` removes them as 0.x did.
 - A teammate who is one of the logins is posted as their Matrix user by every login, so several
   logins on one feed agree on who sent what.
+- `user_agent` defaults to `matrix-bridge/<version>`, and the app session's device reports the
+  bridge's version.
+- Documentation: [configuration](docs/configuration.md) and [operations](docs/operations.md)
+  (running it, signing in, secrets and their rotation, metrics and alerts, upgrading, limitations).
+- Releases: images for amd64 and arm64 on `ghcr.io/lead2deed/matrix-bridge`, signed keyless with
+  cosign; each release's notes carry the image digest.
