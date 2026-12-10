@@ -14,13 +14,16 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -54,6 +57,8 @@ type Fake struct {
 	requests []Request
 	failures []*failure
 	failed   int
+	blobs    map[string][]byte // uploaded, by sha256
+	files    map[string][]byte // a message's file, by message id
 
 	// ContractErrors collects every request or response the published
 	// document does not allow (filled by Start).
@@ -75,6 +80,8 @@ func New(tenant, numberID, number string) *Fake {
 		threads:  map[int64]*Thread{},
 		rosters:  map[int64]*Roster{},
 		messages: map[int64][]*Message{},
+		blobs:    map[string][]byte{},
+		files:    map[string][]byte{},
 		nextID:   1000,
 		// L2D's document makes a delete's key a oneOf whose shapes overlap
 		// (a message's {number_id, id} also satisfies the thread and number
@@ -197,6 +204,58 @@ func (f *Fake) Receive(threadID int64, m Message) Message {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return *f.store(threadID, m)
+}
+
+// ReceiveFile is a message with a file. With data nil the inbox is still
+// fetching it (media.state fetching) until StoreFile.
+func (f *Fake) ReceiveFile(threadID int64, m Message, name, mimetype string, data []byte) Message {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m.Media = &Media{Name: name, Mimetype: mimetype, State: MediaStateFetching, Size: int64(len(data))}
+	if m.Kind == "" {
+		m.Kind = kindOf(mimetype)
+	}
+	if data != nil {
+		m.Media.State = MediaStateStored
+	}
+	stored := f.store(threadID, m)
+	if data != nil {
+		f.files[stored.Id] = data
+	}
+	return *stored
+}
+
+// StoreFile is the inbox getting a file it was fetching.
+func (f *Fake) StoreFile(threadID int64, id string, data []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m := f.find(threadID, id)
+	if m == nil || m.Media == nil {
+		return fmt.Errorf("no message with a file %s in thread %d", id, threadID)
+	}
+	f.files[id] = data
+	m.Media.State, m.Media.Size = MediaStateStored, int64(len(data))
+	f.emitMessage(m)
+	return nil
+}
+
+// File is a message's file as the inbox holds it.
+func (f *Fake) File(id string) []byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.files[id]
+}
+
+func kindOf(mimetype string) string {
+	switch {
+	case strings.HasPrefix(mimetype, "image/"):
+		return "image"
+	case strings.HasPrefix(mimetype, "video/"):
+		return "video"
+	case strings.HasPrefix(mimetype, "audio/"):
+		return "audio"
+	}
+	return "document"
 }
 
 // Update changes a stored message the way WhatsApp would (an edit from the
@@ -617,10 +676,25 @@ func (f *Fake) SendMessage(w http.ResponseWriter, r *http.Request, tenant Tenant
 			return
 		}
 	}
-	m := f.store(id, Message{
+	msg := Message{
 		Id: fmt.Sprintf("pending-%d", f.nextID+1), LocalId: localID, Text: str(body, "text"),
 		FromMe: true, State: MessageStateQueued, SentBy: &SentBy{Username: sub, Name: sub}, Signed: sub,
-	})
+	}
+	var file []byte
+	if att, ok := body["attachment"].(map[string]any); ok {
+		file = f.blobs[str(att, "sha256")]
+		if file == nil {
+			writeError(w, http.StatusBadRequest, "invalid", "attachment: no file uploaded under that hash.", nil)
+			return
+		}
+		mimetype := firstNonEmpty(str(att, "mimetype"), "application/octet-stream")
+		msg.Kind = kindOf(mimetype)
+		msg.Media = &Media{Name: str(att, "filename"), Mimetype: mimetype, State: MediaStateStored, Size: int64(len(file))}
+	}
+	m := f.store(id, msg)
+	if file != nil {
+		f.files[m.Id] = file
+	}
 	placeholder := *m
 	if f.AutoDeliver {
 		f.deliver(id, m.Id)
@@ -638,7 +712,10 @@ func (f *Fake) deliver(threadID int64, placeholderID string) {
 	real := *p
 	real.Id, real.State = "", MessageStateSent
 	f.remove(threadID, placeholderID)
-	f.store(threadID, real)
+	stored := f.store(threadID, real)
+	if file := f.files[placeholderID]; file != nil {
+		f.files[stored.Id] = file
+	}
 }
 
 // Deliver delivers a send by hand, for tests without AutoDeliver.
@@ -762,4 +839,64 @@ func (f *Fake) StartChat(w http.ResponseWriter, r *http.Request, tenant Tenant, 
 	defer f.mu.Unlock()
 	m := f.store(t.Id, Message{LocalId: localID, Text: str(body, "text"), FromMe: true, SentBy: &SentBy{Username: sub, Name: sub}, Signed: sub})
 	writeJSON(w, http.StatusCreated, map[string]any{"thread": f.threads[t.Id], "message": m})
+}
+
+func (f *Fake) GetMedia(w http.ResponseWriter, r *http.Request, tenant Tenant, id ThreadId, msg MessageId, params GetMediaParams) {
+	if f.auth(w, r) == "" || !f.tenantOK(w, tenant) {
+		return
+	}
+	f.mu.Lock()
+	m := f.find(id, msg)
+	data := f.files[msg]
+	f.mu.Unlock()
+	if m == nil || m.Media == nil || data == nil {
+		writeError(w, http.StatusNotFound, "not_found", "Not found.", nil)
+		return
+	}
+	sum := sha256.Sum256(data)
+	w.Header().Set("Content-Type", m.Media.Mimetype)
+	w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (f *Fake) PutBlob(w http.ResponseWriter, r *http.Request, tenant Tenant, sha string, params PutBlobParams) {
+	sub := f.auth(w, r)
+	if sub == "" || !f.tenantOK(w, tenant) {
+		return
+	}
+	data, err := io.ReadAll(r.Body)
+	if err != nil || len(data) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid", "An empty file, or one that could not be read.", nil)
+		return
+	}
+	sum := sha256.Sum256(data)
+	if hex.EncodeToString(sum[:]) != sha {
+		writeError(w, http.StatusUnprocessableEntity, "hash_mismatch", "Those are not the bytes that hash names.", nil)
+		return
+	}
+	mimetype := "application/octet-stream"
+	if params.Mimetype != nil && *params.Mimetype != "" {
+		mimetype = *params.Mimetype
+	}
+	f.mu.Lock()
+	f.blobs[sha] = data
+	f.record(r, sub, map[string]any{"sha256": sha, "size": len(data), "mimetype": mimetype})
+	f.mu.Unlock()
+	writeJSON(w, http.StatusCreated, map[string]any{"sha256": sha, "size": len(data), "mimetype": mimetype})
+}
+
+func (f *Fake) HeadBlob(w http.ResponseWriter, r *http.Request, tenant Tenant, sha string, params HeadBlobParams) {
+	if f.auth(w, r) == "" || !f.tenantOK(w, tenant) {
+		return
+	}
+	f.mu.Lock()
+	data := f.blobs[sha]
+	f.mu.Unlock()
+	if data == nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
 }

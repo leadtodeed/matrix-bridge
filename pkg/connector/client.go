@@ -55,6 +55,7 @@ type Client struct {
 	// The conversations with a room, and whether a message was bridged.
 	roomThreads func(context.Context) ([]int64, error)
 	known       func(context.Context, networkid.MessageID) bool
+	download    func(context.Context, id.ContentURIString, *event.EncryptedFileInfo) ([]byte, error)
 
 	loggedIn atomic.Bool
 	// A puppet has no session: it only lets its user be posted as.
@@ -96,7 +97,9 @@ func (c *Client) teamSender(username, name string) bridgev2.EventSender {
 	} else {
 		c.name(uid, firstOf(name, username)+" (l2d)")
 	}
-	if c.cfg().puppet(username) != nil {
+	// A teammate who is a login (or a puppet) here is posted as their Matrix
+	// user by every login, so the logins following one feed agree on it.
+	if c.cfg().puppet(username) != nil || c.cfg().login(username) != nil {
 		return bridgev2.EventSender{SenderLogin: loginID(username), Sender: uid}
 	}
 	return bridgev2.EventSender{Sender: uid}
@@ -643,8 +646,8 @@ func content(m *Message) *event.MessageEventContent {
 	case m.Kind == "chat" || m.Kind == "":
 	case kindLabel[m.Kind] != "":
 		label := "[" + kindLabel[m.Kind]
-		if m.Media != nil && m.Media.Filename != "" {
-			label += ": " + m.Media.Filename
+		if m.Media != nil && m.Media.Name != "" {
+			label += ": " + m.Media.Name
 		}
 		label += "]"
 		if body == "" {
@@ -676,9 +679,14 @@ func metaOf(m *Message) *MessageMetadata {
 		Reactions: reactionSig(m), Read: m.State == "read"}
 }
 
+// convert is a message as Matrix shows it, without its file (attachFile).
 func (c *Client) convert(m *Message) *bridgev2.ConvertedMessage {
+	ct := content(m)
+	if m.Deleted != nil {
+		ct = deletedContent(m)
+	}
 	cm := &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{
-		Type: event.EventMessage, Content: content(m), DBMetadata: metaOf(m),
+		Type: event.EventMessage, Content: ct, DBMetadata: metaOf(m),
 	}}}
 	if m.Reply != nil && m.Reply.To != "" {
 		cm.ReplyTo = &networkid.MessageOptionalPartID{MessageID: waID(m.NumberID, m.Reply.To)}
@@ -687,10 +695,14 @@ func (c *Client) convert(m *Message) *bridgev2.ConvertedMessage {
 }
 
 func (c *Client) convertMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, m *Message) (*bridgev2.ConvertedMessage, error) {
-	if m.Deleted != nil {
+	if m.Deleted != nil && c.cfg().redactDeleted() {
 		return nil, bridgev2.ErrIgnoringRemoteEvent
 	}
-	return c.convert(m), nil
+	cm := c.convert(m)
+	if storedFile(m) {
+		c.attachFile(ctx, intent, portal.MXID, m, cm.Parts[0])
+	}
+	return cm, nil
 }
 
 // handleExisting turns the feed's "this message, as it is now" into what
@@ -708,16 +720,10 @@ func (c *Client) handleExisting(ctx context.Context, portal *bridgev2.Portal, in
 	}
 	key := c.portalKey(m.ThreadID)
 	var subs []bridgev2.RemoteEvent
-	switch {
-	case m.Deleted != nil && !meta.Deleted:
-		meta.Deleted = true
-		subs = append(subs, &simplevent.MessageRemove{
-			EventMeta:     simplevent.EventMeta{Type: bridgev2.RemoteEventMessageRemove, PortalKey: key, Sender: c.senderOf(t, m)},
-			TargetMessage: part.ID,
-		})
-	case m.Deleted == nil && m.Text != meta.Text:
-		meta.Text = m.Text
-		newContent := content(m)
+	// The file arrived since (the inbox was still fetching it).
+	fileArrived := storedFile(m) && meta.MediaURL == "" && portal != nil &&
+		c.uploadFile(ctx, intent, portal.MXID, m, meta) == nil
+	edit := func(newContent *event.MessageEventContent) {
 		subs = append(subs, &simplevent.Message[*Message]{
 			EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventEdit, PortalKey: key, Sender: c.senderOf(t, m),
 				Timestamp: time.Now()},
@@ -730,6 +736,25 @@ func (c *Client) handleExisting(ctx context.Context, portal *bridgev2.Portal, in
 				}}}, nil
 			},
 		})
+	}
+	switch {
+	case m.Deleted != nil && !meta.Deleted:
+		meta.Deleted = true
+		if c.cfg().redactDeleted() {
+			subs = append(subs, &simplevent.MessageRemove{
+				EventMeta:     simplevent.EventMeta{Type: bridgev2.RemoteEventMessageRemove, PortalKey: key, Sender: c.senderOf(t, m)},
+				TargetMessage: part.ID,
+			})
+		} else {
+			edit(deletedContent(m))
+		}
+	case m.Deleted == nil && (m.Text != meta.Text || fileArrived):
+		meta.Text = m.Text
+		if meta.MediaURL != "" && m.Media != nil {
+			edit(mediaContent(m, meta.MediaURL, meta.MediaFile))
+		} else {
+			edit(content(m))
+		}
 	}
 	if sig := reactionSig(m); sig != meta.Reactions {
 		meta.Reactions = sig
@@ -874,12 +899,18 @@ func remoteID(msg *database.Message) string {
 }
 
 func (c *Client) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMessage) (*bridgev2.MatrixMessageResponse, error) {
+	isFile := false
 	switch msg.Content.MsgType {
 	case event.MsgText, event.MsgNotice, event.MsgEmote:
+	case event.MsgImage, event.MsgVideo, event.MsgAudio, event.MsgFile:
+		isFile = true
 	default:
-		return nil, fmt.Errorf("only text can be sent to WhatsApp from here for now")
+		return nil, fmt.Errorf("%s cannot be sent to WhatsApp from here", msg.Content.MsgType)
 	}
 	if number, digits, ok := c.pendingChat(msg.Portal); ok {
+		if isFile {
+			return nil, fmt.Errorf("start the chat with a text message; files can follow")
+		}
 		return c.startChat(ctx, msg, number, digits)
 	}
 	tid, err := threadOf(msg.Portal)
@@ -891,11 +922,16 @@ func (c *Client) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMe
 	if msg.ReplyTo != nil {
 		replyTo = remoteID(msg.ReplyTo)
 	}
-	sent, err := c.api().Send(ctx, tid, localID, msg.Content.Body, replyTo)
+	var sent *Message
+	meta := &MessageMetadata{Text: msg.Content.Body}
+	if isFile {
+		sent, meta, err = c.sendFile(ctx, msg, tid, localID, replyTo)
+	} else {
+		sent, err = c.api().Send(ctx, tid, localID, msg.Content.Body, replyTo, nil)
+	}
 	if err != nil {
 		return nil, err
 	}
-	meta := &MessageMetadata{Text: msg.Content.Body}
 	if sent != nil {
 		meta.RemoteID, meta.Sort = sent.ID, sent.Sort
 	}
@@ -997,11 +1033,15 @@ func (c *Client) FetchMessages(ctx context.Context, p bridgev2.FetchMessagesPara
 	}
 	out := &bridgev2.FetchMessagesResponse{HasMore: hasOlder, Forward: p.Forward}
 	for _, m := range msgs {
-		if skip(m) || m.Deleted != nil {
+		if skip(m) || (m.Deleted != nil && c.cfg().redactDeleted()) {
 			continue
 		}
+		cm := c.convert(m)
+		if storedFile(m) {
+			c.attachFile(ctx, c.conn.br.Bot, p.Portal.MXID, m, cm.Parts[0])
+		}
 		bm := &bridgev2.BackfillMessage{
-			ConvertedMessage: c.convert(m),
+			ConvertedMessage: cm,
 			Sender:           c.senderOf(t, m),
 			ID:               msgID(m),
 			Timestamp:        time.UnixMilli(m.Ts),

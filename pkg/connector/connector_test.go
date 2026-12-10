@@ -6,6 +6,7 @@ package connector
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"regexp"
@@ -23,6 +24,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	up "go.mau.fi/util/configupgrade"
 	"gopkg.in/yaml.v3"
+	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 
 	"github.com/lead2deed/matrix-bridge/internal/fakel2d"
 )
@@ -203,10 +206,10 @@ func TestSessionAgainstFake(t *testing.T) {
 		t.Fatalf("thread: %v %v", thread, err)
 	}
 	h.fake.AllowContract(`Error at "/local_id"`) // the next send is wrong on purpose
-	if _, err = s.Send(ctx, h.direct.Id, "$not:a-local-id", "x", ""); err == nil || !strings.Contains(err.Error(), "400") {
+	if _, err = s.Send(ctx, h.direct.Id, "$not:a-local-id", "x", "", nil); err == nil || !strings.Contains(err.Error(), "400") {
 		t.Fatalf("an invalid local_id must be refused, got %v", err)
 	}
-	sent, err := s.Send(ctx, h.direct.Id, localIDFor("$event:example.com"), "hello", "")
+	sent, err := s.Send(ctx, h.direct.Id, localIDFor("$event:example.com"), "hello", "", nil)
 	if err != nil || !strings.HasPrefix(sent.ID, "pending-") {
 		t.Fatalf("send: %+v %v", sent, err)
 	}
@@ -268,7 +271,7 @@ func TestFeedBecomesEvents(t *testing.T) {
 	// A send from Matrix: its placeholder never surfaces, the delivered
 	// message comes keyed by the local_id the bridge chose.
 	local := localIDFor("$matrix-event:example.com")
-	if _, err := h.client.api().Send(context.Background(), h.direct.Id, local, "from matrix", ""); err != nil {
+	if _, err := h.client.api().Send(context.Background(), h.direct.Id, local, "from matrix", "", nil); err != nil {
 		t.Fatal(err)
 	}
 	if evt = h.next(); evt.ID != networkid.MessageID("l:"+local) {
@@ -303,15 +306,48 @@ func TestExistingMessageDiff(t *testing.T) {
 		t.Fatalf("reaction: %v", got)
 	}
 	deleted := reacted
-	deleted.Deleted = &Deleted{At: 1}
+	deleted.Deleted = &Deleted{At: 1, How: "sender"}
 	res, _ = h.client.handleExisting(ctx, nil, nil, []*database.Message{part}, &deleted)
-	if got := kinds(res); len(got) != 1 || got[0] != bridgev2.RemoteEventMessageRemove {
-		t.Fatalf("delete: %v", got)
+	if got := kinds(res); len(got) != 1 || got[0] != bridgev2.RemoteEventEdit {
+		t.Fatalf("a delete is marked by default: %v", got)
+	}
+	marked := editContent(t, res.SubEvents[0])
+	if !strings.Contains(marked.Body, "Deleted") || !strings.Contains(marked.Body, "changed") || !strings.Contains(marked.FormattedBody, "<del>changed</del>") {
+		t.Fatalf("marked: %+v", marked)
 	}
 	res, _ = h.client.handleExisting(ctx, nil, nil, []*database.Message{part}, &deleted)
 	if got := kinds(res); len(got) != 0 {
 		t.Fatalf("the same state again changes nothing: %v", got)
 	}
+
+	h.client.conn.Cfg.DeletedMessages = "redact"
+	part = &database.Message{ID: networkid.MessageID(m.Id), Metadata: metaOf(msg)}
+	res, _ = h.client.handleExisting(ctx, nil, nil, []*database.Message{part}, &deleted)
+	if got := kinds(res); len(got) != 2 || got[0] != bridgev2.RemoteEventMessageRemove {
+		t.Fatalf("redact removes it (and syncs its reactions): %v", got)
+	}
+	if _, err := h.client.convertMessage(ctx, nil, nil, &deleted); err != bridgev2.ErrIgnoringRemoteEvent {
+		t.Fatalf("a message first seen deleted is not posted when redacting: %v", err)
+	}
+	h.client.conn.Cfg.DeletedMessages = ""
+	cm, err := h.client.convertMessage(ctx, nil, nil, &deleted)
+	if err != nil || !strings.Contains(cm.Parts[0].Content.Body, "Deleted") {
+		t.Fatalf("a message first seen deleted is posted marked: %v %v", cm, err)
+	}
+}
+
+// editContent is what an edit event makes the message.
+func editContent(t *testing.T, evt bridgev2.RemoteEvent) *event.MessageEventContent {
+	t.Helper()
+	e, ok := evt.(*simplevent.Message[*Message])
+	if !ok || e.ConvertEditFunc == nil {
+		t.Fatalf("not an edit: %T", evt)
+	}
+	ce, err := e.ConvertEditFunc(context.Background(), nil, nil, []*database.Message{{}}, e.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ce.ModifiedParts[0].Content
 }
 
 func TestResyncRecovers(t *testing.T) {
@@ -421,7 +457,7 @@ func TestRetries(t *testing.T) {
 	before := testutil.ToFloat64(metricRetries.WithLabelValues("429"))
 	h.fake.FailNext("/messages", 1, http.StatusTooManyRequests, "1")
 	start := time.Now()
-	if _, err := s.Send(ctx, h.direct.Id, localIDFor("$retry:example.com"), "hi", ""); err != nil {
+	if _, err := s.Send(ctx, h.direct.Id, localIDFor("$retry:example.com"), "hi", "", nil); err != nil {
 		t.Fatal(err)
 	}
 	if waited := time.Since(start); waited < 900*time.Millisecond {
@@ -433,13 +469,13 @@ func TestRetries(t *testing.T) {
 	// A wait longer than a request should sit out is the caller's.
 	h.fake.FailNext("/messages", 1, http.StatusServiceUnavailable, "3600")
 	start = time.Now()
-	if _, err := s.Send(ctx, h.direct.Id, localIDFor("$later:example.com"), "hi", ""); err == nil || time.Since(start) > time.Second {
+	if _, err := s.Send(ctx, h.direct.Id, localIDFor("$later:example.com"), "hi", "", nil); err == nil || time.Since(start) > time.Second {
 		t.Fatalf("a long Retry-After is returned at once, got %v after %s", err, time.Since(start))
 	}
 	// A refusal is not retried.
 	failed := h.fake.Failed()
 	h.fake.FailNext("/messages", 1, http.StatusForbidden, "")
-	if _, err := s.Send(ctx, h.direct.Id, localIDFor("$refused:example.com"), "hi", ""); err == nil || !unauthorized(err) {
+	if _, err := s.Send(ctx, h.direct.Id, localIDFor("$refused:example.com"), "hi", "", nil); err == nil || !unauthorized(err) {
 		t.Fatalf("403: %v", err)
 	}
 	if h.fake.Failed() != failed+1 {
@@ -507,5 +543,137 @@ func TestValidateConfig(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("want %q in %v", want, err)
 		}
+	}
+}
+
+// fakeMatrix is the homeserver's media repository, for uploads.
+type fakeMatrix struct {
+	bridgev2.MatrixAPI
+	mu      sync.Mutex
+	uploads map[id.ContentURIString][]byte
+}
+
+func (fm *fakeMatrix) UploadMedia(_ context.Context, _ id.RoomID, data []byte, _, _ string) (id.ContentURIString, *event.EncryptedFileInfo, error) {
+	fm.mu.Lock()
+	defer fm.mu.Unlock()
+	if fm.uploads == nil {
+		fm.uploads = map[id.ContentURIString][]byte{}
+	}
+	url := id.ContentURIString(fmt.Sprintf("mxc://example.com/%d", len(fm.uploads)+1))
+	fm.uploads[url] = data
+	return url, nil, nil
+}
+
+func TestFilesFromWhatsApp(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	fm := &fakeMatrix{}
+	portal := &bridgev2.Portal{Portal: &database.Portal{MXID: "!room:example.com"}}
+	h.follow()
+	time.Sleep(200 * time.Millisecond)
+
+	photo := []byte("\xff\xd8\xff a photo")
+	h.fake.ReceiveFile(h.direct.Id, fakel2d.Message{Text: "the kitchen"}, "kitchen.jpg", "image/jpeg", photo)
+	evt := h.next()
+	cm, err := evt.ConvertMessageFunc(ctx, portal, fm, evt.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct := cm.Parts[0].Content
+	if ct.MsgType != event.MsgImage || ct.FileName != "kitchen.jpg" || ct.Body != "the kitchen" ||
+		string(fm.uploads[ct.URL]) != string(photo) || ct.Info.MimeType != "image/jpeg" {
+		t.Fatalf("a stored photo becomes the image with its caption: %+v", ct)
+	}
+
+	// A file the inbox is still fetching is a line, and the file once it has it.
+	pending := h.fake.ReceiveFile(h.direct.Id, fakel2d.Message{Kind: "ptt"}, "", "audio/ogg", nil)
+	evt = h.next()
+	cm, _ = evt.ConvertMessageFunc(ctx, portal, fm, evt.Data)
+	if ct = cm.Parts[0].Content; ct.MsgType != event.MsgText || !strings.Contains(ct.Body, "voice note") {
+		t.Fatalf("a file not there yet is a line: %+v", ct)
+	}
+	part := &database.Message{ID: evt.ID, Metadata: cm.Parts[0].DBMetadata}
+	voice := []byte("OggS a voice note")
+	if err = h.fake.StoreFile(h.direct.Id, pending.Id, voice); err != nil {
+		t.Fatal(err)
+	}
+	evt = h.next()
+	res, _ := evt.HandleExistingFunc(ctx, portal, fm, []*database.Message{part}, evt.Data)
+	if len(res.SubEvents) != 1 {
+		t.Fatalf("the file arriving is one edit, got %d events", len(res.SubEvents))
+	}
+	ct = editContent(t, res.SubEvents[0])
+	if ct.MsgType != event.MsgAudio || ct.MSC3245Voice == nil || string(fm.uploads[ct.URL]) != string(voice) {
+		t.Fatalf("the edit is the voice note: %+v", ct)
+	}
+	// A new caption keeps the file.
+	evt.Data.Text = "with words"
+	res, _ = evt.HandleExistingFunc(ctx, portal, fm, []*database.Message{part}, evt.Data)
+	if ct = editContent(t, res.SubEvents[0]); ct.MsgType != event.MsgAudio || ct.Body != "with words" || ct.URL == "" {
+		t.Fatalf("caption edit: %+v", ct)
+	}
+}
+
+func TestFilesToWhatsApp(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	doc := []byte("%PDF-1.7 a floor plan")
+	h.client.download = func(_ context.Context, uri id.ContentURIString, _ *event.EncryptedFileInfo) ([]byte, error) {
+		if uri != "mxc://example.com/plan" {
+			return nil, fmt.Errorf("unknown %s", uri)
+		}
+		return doc, nil
+	}
+	send := func(evtID id.EventID, ct *event.MessageEventContent) (*bridgev2.MatrixMessageResponse, error) {
+		return h.client.HandleMatrixMessage(ctx, &bridgev2.MatrixMessage{MatrixEventBase: bridgev2.MatrixEventBase[*event.MessageEventContent]{
+			Event: &event.Event{ID: evtID}, Content: ct,
+			Portal: &bridgev2.Portal{Portal: &database.Portal{PortalKey: h.client.portalKey(h.direct.Id)}},
+		}})
+	}
+	resp, err := send("$plan:example.com", &event.MessageEventContent{MsgType: event.MsgFile, Body: "the plan, signed", FileName: "plan.pdf",
+		URL: "mxc://example.com/plan", Info: &event.FileInfo{MimeType: "application/pdf", Size: len(doc)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := h.fake.Messages(h.direct.Id)
+	got := msgs[len(msgs)-1]
+	if got.Media == nil || got.Media.Name != "plan.pdf" || got.Text != "the plan, signed" || string(h.fake.File(got.Id)) != string(doc) {
+		t.Fatalf("in the inbox: %+v", got)
+	}
+	if meta := resp.DB.Metadata.(*MessageMetadata); meta.MediaURL != "mxc://example.com/plan" || meta.Text != "the plan, signed" {
+		t.Fatalf("kept: %+v", meta)
+	}
+	h.client.conn.Cfg.MaxFileBytes = 4
+	if _, err = send("$big:example.com", &event.MessageEventContent{MsgType: event.MsgFile, Body: "big.pdf", FileName: "big.pdf",
+		URL: "mxc://example.com/plan"}); err == nil || !strings.Contains(err.Error(), "larger") {
+		t.Fatalf("too large: %v", err)
+	}
+}
+
+func TestSeveralLoginsAgreeOnSenders(t *testing.T) {
+	h := newHarness(t, func(c *Config) {
+		c.Logins = append(c.Logins, LoginConfig{MXID: "@bob:example.com", Username: "bob", Email: "bob@example.com"})
+	})
+	login := &bridgev2.UserLogin{
+		UserLogin: &database.UserLogin{ID: loginID("bob"), Metadata: &UserLoginMetadata{Username: "bob"}},
+		Log:       zerolog.Nop(),
+	}
+	if err := h.client.conn.LoadUserLogin(context.Background(), login); err != nil {
+		t.Fatal(err)
+	}
+	bob := login.Client.(*Client)
+	th := &Thread{ID: h.direct.Id, NumberID: numberID, Phone: contact}
+	byBob := &Message{FromMe: true, SentBy: &SentBy{Username: "bob", Name: "Bob"}, NumberID: numberID}
+	a, b := h.client.senderOf(th, byBob), bob.senderOf(th, byBob)
+	if a.Sender != b.Sender || a.SenderLogin != loginID("bob") || b.SenderLogin != loginID("bob") || a.IsFromMe || !b.IsFromMe {
+		t.Fatalf("alice sees %+v, bob %+v", a, b)
+	}
+	// Each signs as itself.
+	if _, err := bob.api().Send(context.Background(), h.direct.Id, localIDFor("$bob:example.com"), "from bob", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	reqs := h.fake.Requests()
+	if last := reqs[len(reqs)-1]; last.Sub != "bob" {
+		t.Fatalf("bob's send was signed as %q", last.Sub)
 	}
 }

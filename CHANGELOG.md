@@ -28,3 +28,12 @@ All notable changes to this project are written down here. Versions follow
   a 410 or a failed lookup the rooms are reconciled with the inbox instead of skipping the gap.
 - Prometheus metrics (`metrics.listen`).
 - The config is checked at start (tenant, inbox URL, numbers).
+- Files both ways: photos, videos, voice notes and documents from WhatsApp are fetched from the
+  inbox and posted as files (one the inbox is still fetching becomes the file when it has it);
+  files from Matrix are uploaded to the inbox and sent, their text as the caption. Up to
+  `max_file_bytes`. Fixed: a file's name is the inbox's `media.name` (0.x read a field that does
+  not exist).
+- Deleted messages stay in the room, struck through, as the inbox shows them to the team;
+  `deleted_messages: redact` removes them as 0.x did.
+- A teammate who is one of the logins is posted as their Matrix user by every login, so several
+  logins on one feed agree on who sent what.

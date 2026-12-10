@@ -20,12 +20,15 @@ see [CHANGELOG.md](CHANGELOG.md).
 | --- | --- |
 | a 1:1 chat / a group | a DM with the contact's ghost / a room with each member's ghost |
 | the contact's messages | their ghost, `@l2d_p=3a447700900123:example.com` |
-| the team's sends (inbox, apps, automations) | the sender's ghost ("Name (l2d)", or its `sender_names` name); the login's own, and a `puppets` username's, as that Matrix user (double puppeting) |
+| the team's sends (inbox, apps, automations) | the sender's ghost ("Name (l2d)", or its `sender_names` name); a login's, and a `puppets` username's, as that Matrix user (double puppeting) |
 | the phone's own sends | an "L2D phone" ghost |
-| edits, deletes for everyone, reactions, "read" | edits, redactions, reactions, the contact's read receipt |
+| photos, videos, voice notes, documents | the file, with its caption; one the inbox is still fetching is a line (`[📷 photo] caption`) until the file replaces it |
+| edits, reactions, "read" | edits, reactions, the contact's read receipt |
+| deletes for everyone | the message struck through, "🗑 Deleted: …", as the inbox shows it to the team; or removed, with `deleted_messages: redact` |
 
-From Matrix: text (with replies), edits, deletes, reactions and read marks. Files from Matrix
-are refused; files from WhatsApp arrive as a line like `[📷 photo] caption`.
+From Matrix: text (with replies), files (images, video, audio, documents; the message text is
+the caption), edits, deletes, reactions and read marks. Files are bridged up to `max_file_bytes`
+(50 MiB) either way; a larger one stays a line, or is refused with a notice.
 
 **Starting a chat**: `!l2d start-chat +447700900123` in a DM with the bridge bot (`@l2dbot`), or a
 DM in Element with a contact's ghost. It goes from the login's number (`logins[].number`, else

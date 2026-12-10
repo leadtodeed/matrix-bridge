@@ -15,6 +15,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
 
@@ -189,6 +190,9 @@ type MessageMetadata struct {
 	Deleted   bool   `json:"deleted,omitempty"`
 	Reactions string `json:"reactions,omitempty"`
 	Read      bool   `json:"read,omitempty"`
+	// The file in Matrix, once it is there.
+	MediaURL  id.ContentURIString      `json:"media_url,omitempty"`
+	MediaFile *event.EncryptedFileInfo `json:"media_file,omitempty"`
 }
 
 func (c *Connector) GetDBMetaTypes() database.MetaTypes {
@@ -228,6 +232,9 @@ func (c *Connector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin
 			}
 		}
 		return out, nil
+	}
+	cl.download = func(ctx context.Context, uri id.ContentURIString, file *event.EncryptedFileInfo) ([]byte, error) {
+		return c.br.Bot.DownloadMedia(ctx, uri, file)
 	}
 	cl.known = func(ctx context.Context, id networkid.MessageID) bool {
 		m, err := c.br.DB.Message.GetFirstPartByID(ctx, login.ID, id)

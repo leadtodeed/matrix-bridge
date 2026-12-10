@@ -31,6 +31,12 @@ numbers:
 # Messages copied into a room when it is created.
 backfill_limit: 50
 
+# A message deleted for everyone: mark (it stays, struck through, as the inbox
+# shows it to the team) or redact (it is removed from the room).
+deleted_messages: mark
+# The largest file bridged either way, in bytes (50 MiB).
+max_file_bytes: 52428800
+
 # Matrix users with their own app session (tools/l2d-signin.py gets the first
 # refresh token; the bridge keeps the rotated ones in its database).
 logins:

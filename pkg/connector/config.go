@@ -62,7 +62,25 @@ type Config struct {
 	// The name of each login's space of bridged rooms.
 	SpaceName string `yaml:"space_name"`
 
+	// What a message deleted for everyone becomes in Matrix: "mark" (it
+	// stays, struck through, as the inbox shows it to the team; the
+	// default) or "redact" (it is removed).
+	DeletedMessages string `yaml:"deleted_messages"`
+	// The largest file bridged either way; 0 is 50 MiB.
+	MaxFileBytes int64 `yaml:"max_file_bytes"`
+
 	Metrics MetricsConfig `yaml:"metrics"`
+}
+
+func (c *Config) redactDeleted() bool { return c.DeletedMessages == "redact" }
+
+func (c *Config) login(username string) *LoginConfig {
+	for i := range c.Logins {
+		if c.Logins[i].Username == username {
+			return &c.Logins[i]
+		}
+	}
+	return nil
 }
 
 // NumberConfig is one WhatsApp number of the tenant (its session id in the
@@ -107,6 +125,11 @@ func (c *Connector) ValidateConfig() error {
 			problems = append(problems, fmt.Sprintf("network.numbers: %q is not a number's session id", n.ID))
 		}
 		seen[n.ID] = true
+	}
+	switch cfg.DeletedMessages {
+	case "", "mark", "redact":
+	default:
+		problems = append(problems, fmt.Sprintf("network.deleted_messages is %q; want mark or redact", cfg.DeletedMessages))
 	}
 	for _, lc := range cfg.Logins {
 		if lc.Number != "" && !seen[lc.Number] {
@@ -228,6 +251,8 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.List, "puppets")
 	helper.Copy(up.Map, "sender_names")
 	helper.Copy(up.Str, "space_name")
+	helper.Copy(up.Str, "deleted_messages")
+	helper.Copy(up.Int, "max_file_bytes")
 	helper.Copy(up.Str|up.Null, "metrics", "listen")
 }
 

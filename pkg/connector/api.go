@@ -7,6 +7,8 @@ package connector
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,12 +75,25 @@ type Reply struct {
 }
 
 type Media struct {
-	Mimetype string `json:"mimetype"`
-	Filename string `json:"filename"`
+	// stored (GET …/media has it), fetching (not yet), failed.
+	State      string `json:"state"`
+	Name       string `json:"name"`
+	Mimetype   string `json:"mimetype"`
+	Size       int64  `json:"size"`
+	DurationMS int64  `json:"duration_ms"`
+}
+
+// BlobRef is a file uploaded already, sent by name.
+type BlobRef struct {
+	SHA256   string `json:"sha256"`
+	Filename string `json:"filename,omitempty"`
+	Mimetype string `json:"mimetype,omitempty"`
 }
 
 type Deleted struct {
 	At int64 `json:"at"`
+	// sender (took it back) or admin (a group's admin did).
+	How string `json:"how"`
 }
 
 type Edited struct {
@@ -156,20 +171,25 @@ type Session struct {
 
 func (s *Session) do(ctx context.Context, method, base, path string, body any, auth bool) (*http.Response, error) {
 	var rd io.Reader
-	if body != nil {
+	contentType := ""
+	switch b := body.(type) {
+	case nil:
+	case []byte: // a file
+		rd, contentType = bytes.NewReader(b), "application/octet-stream"
+	default:
 		buf, err := json.Marshal(body)
 		if err != nil {
 			return nil, err
 		}
-		rd = bytes.NewReader(buf)
+		rd, contentType = bytes.NewReader(buf), "application/json"
 	}
 	req, err := http.NewRequestWithContext(ctx, method, base+path, rd)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", s.cfg.UserAgent)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 	if auth {
 		tok, err := s.access(ctx)
@@ -193,8 +213,27 @@ func decode(resp *http.Response, into any) error {
 	if into == nil || resp.StatusCode == http.StatusNoContent {
 		return nil
 	}
+	if raw, ok := into.(*rawBody); ok {
+		data, err := io.ReadAll(io.LimitReader(resp.Body, raw.max+1))
+		if err != nil {
+			return err
+		}
+		if int64(len(data)) > raw.max {
+			return errTooLarge
+		}
+		raw.data = data
+		return nil
+	}
 	return json.NewDecoder(resp.Body).Decode(into)
 }
+
+// rawBody takes an answer's bytes as they are, up to max.
+type rawBody struct {
+	max  int64
+	data []byte
+}
+
+var errTooLarge = errors.New("the file is larger than the bridge takes (network.max_file_bytes)")
 
 func (s *Session) access(ctx context.Context) (string, error) {
 	s.mu.Lock()
@@ -291,7 +330,8 @@ func (s *Session) call(ctx context.Context, method, path string, body, into any)
 
 func (s *Session) Me(ctx context.Context) (map[string]any, error) {
 	var out map[string]any
-	return out, s.call(ctx, http.MethodGet, "/api/v1/me", nil, &out)
+	err := s.call(ctx, http.MethodGet, "/api/v1/me", nil, &out)
+	return out, err
 }
 
 // Cursor is a fresh place in the feed: the first page of the snapshot
@@ -300,7 +340,8 @@ func (s *Session) Cursor(ctx context.Context) (string, error) {
 	var out struct {
 		Cursor string `json:"cursor"`
 	}
-	return out.Cursor, s.api(ctx, http.MethodGet, "/sync", nil, &out)
+	err := s.api(ctx, http.MethodGet, "/sync", nil, &out)
+	return out.Cursor, err
 }
 
 func (s *Session) Changes(ctx context.Context, cursor string, wait int) (*syncResponse, error) {
@@ -333,15 +374,19 @@ func (s *Session) Messages(ctx context.Context, threadID int64, before string, l
 	return out.Messages, out.HasOlder, err
 }
 
-func (s *Session) Send(ctx context.Context, threadID int64, localID, text, replyTo string) (*Message, error) {
+func (s *Session) Send(ctx context.Context, threadID int64, localID, text, replyTo string, att *BlobRef) (*Message, error) {
 	body := map[string]any{"local_id": localID, "text": text}
 	if replyTo != "" {
 		body["reply_to"] = replyTo
 	}
+	if att != nil {
+		body["attachment"] = att
+	}
 	var out struct {
 		Message *Message `json:"message"`
 	}
-	return out.Message, s.api(ctx, http.MethodPost, fmt.Sprintf("/threads/%d/messages", threadID), body, &out)
+	err := s.api(ctx, http.MethodPost, fmt.Sprintf("/threads/%d/messages", threadID), body, &out)
+	return out.Message, err
 }
 
 func (s *Session) Edit(ctx context.Context, threadID int64, msgID, text string) error {
@@ -370,7 +415,8 @@ func (s *Session) Search(ctx context.Context, q, numberID string) ([]int64, erro
 		Chats []int64 `json:"chats"`
 	}
 	v := url.Values{"q": {q}, "number_id": {numberID}}
-	return out.Chats, s.api(ctx, http.MethodGet, "/search?"+v.Encode(), nil, &out)
+	err := s.api(ctx, http.MethodGet, "/search?"+v.Encode(), nil, &out)
+	return out.Chats, err
 }
 
 // StartChat opens a conversation with somebody by sending its first
@@ -389,4 +435,20 @@ func (s *Session) StartChat(ctx context.Context, numberID, phone, localID, text 
 		err = fmt.Errorf("the new chat came back without its conversation")
 	}
 	return out.Thread, out.Message, err
+}
+
+// Media is a message's stored file, at most max bytes.
+func (s *Session) Media(ctx context.Context, threadID int64, msgID string, max int64) ([]byte, error) {
+	out := &rawBody{max: max}
+	err := s.api(ctx, http.MethodGet, fmt.Sprintf("/threads/%d/messages/%s/media", threadID, url.PathEscape(msgID)), nil, out)
+	return out.data, err
+}
+
+// PutBlob uploads a file under the hash of its bytes, for a send to name.
+// Uploading one the inbox holds already is no error.
+func (s *Session) PutBlob(ctx context.Context, data []byte, filename, mimetype string) (*BlobRef, error) {
+	sum := sha256.Sum256(data)
+	ref := &BlobRef{SHA256: hex.EncodeToString(sum[:]), Filename: filename, Mimetype: mimetype}
+	q := url.Values{"filename": {filename}, "mimetype": {mimetype}}
+	return ref, s.api(ctx, http.MethodPut, "/blobs/"+ref.SHA256+"?"+q.Encode(), data, nil)
 }
